@@ -1,0 +1,196 @@
+# Measure shared quota accounting
+
+Use the [quota probe](../tests/quota_bench.rs) to
+measure local accounting, contention, and Redis admission separately.
+The probe excludes operation execution and provider work.
+
+## Run the probe
+
+Start a disposable Redis instance and keep it running. The probe creates
+a unique namespace and leaves its records in Redis. From the repository
+root, run the following command with your Redis URL.
+
+```sh
+CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:57139/ \
+  cargo test --release --locked -p calcugator --features redis \
+  --test quota_bench -- --ignored --nocapture --test-threads=1
+```
+
+Expect five passing tests. Each row reports the median of nine round
+averages after one warmup round. Parentheses show the minimum and maximum
+round averages. These are elapsed times per completed operation, including
+when several workers run concurrently.
+
+## In-memory reservations
+
+One local run used Rust 1.100.1 on arm64 macOS. Each round creates one
+automatic-clock client and times 2,000 reservations. Timing includes
+building the payer map, acquiring the reservation, dispatching calls,
+reporting usage, and settling the reservation. Every payer shares the
+same meter. Each call reserves one unit and reports zero usage so the
+same buckets can serve the entire run without refill.
+
+| Calls per reservation | One payer (ns) | Four payers (ns) |
+| ---: | ---: | ---: |
+| 0 | 273 (217–279) | 325 (322–334) |
+| 1 | 263 (254–269) | 354 (347–360) |
+| 10 | 485 (473–489) | 559 (550–578) |
+| 100 | 2,464 (2,439–2,488) | 2,588 (2,545–2,595) |
+
+The client keeps live holds in deadline order and removes them at settlement.
+These short rounds don't measure sustained expiry or refill work.
+
+## Published plan overhead
+
+The `revision_cost` probe times 10,000 reservations per round with one
+dispatch and a full refund. Each published request clones the expected
+plan map. Publication itself happens outside the timed interval.
+
+| Payers | Static (ns) | Published (ns) |
+| ---: | ---: | ---: |
+| 1 | 258 (255–289) | 290 (287–293) |
+| 4 | 359 (355–369) | 397 (394–405) |
+
+## Idle allowances
+
+The `idle_allowances` probe spends one unit from each customer's allowance
+before timing starts. Each sample advances the manual clock one second,
+reserves one unit for an unrelated customer and drops the unused hold.
+The table shows median nanoseconds for that sequence over nine samples
+after warmup, from one local release build before and after the change.
+
+| Partially spent allowances | Scan every balance (ns) | Apply elapsed time on access (ns) |
+| ---: | ---: | ---: |
+| 1,000 | 8,084 | 666 |
+| 100,000 | 129,583 | 292 |
+| 1,000,000 | 1,183,167 | 292 |
+
+The store now skips idle allowances on clock updates. It maintains a
+cleanup index for timed policies. The small-store `memory_accounting`
+probe with one call rose from 220 to 248 ns for one payer and from 257
+to 331 ns for four payers in the same comparison. The idle probe times
+one operation per sample, so sub-microsecond differences are sensitive
+to timing noise. It excludes the cost of building the customer population
+and does not measure a backlog of simultaneous resets.
+
+## Session grant storage
+
+The [grant churn probe](../tests/grant_churn.rs) runs
+100,000 sessions twice per store. The burst creates all sessions at one
+clock value. The rolling run creates 10,000 every 20 simulated seconds.
+Each session creates one grant with a 10-second creation deadline, reserves
+3 units for 5 seconds, immediately settles 2 units and closes. Only the
+grant pays. No worker holds a lease across clock ticks.
+
+Use a disposable Redis instance. The probe advances the clock in two
+fresh namespaces and leaves their clock keys behind. Run serially because
+the allocation counter covers the entire test process.
+
+```sh
+CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
+  cargo test --release --locked -p calcugator --all-features \
+  --test grant_churn -- --ignored --nocapture --test-threads=1
+```
+
+For Memory alone, append `memory_churn` to the command. The probe sweeps
+in batches of 256 until caught up before admitting each group. It samples
+storage after each group and at three more ticks after admissions stop.
+
+One local release run per backend used Rust 1.100.1 on arm64 macOS and
+Redis 8.12.2 over loopback. Reserve latency includes the store call and
+any Redis round trip. It excludes request construction, creation,
+settlement, closure, sweeping and storage inspection.
+
+| Backend | Workload | Peak sample (MiB) | After cleanup (bytes) | Reserve p50 / p95 (µs) | Sweep entries/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| MemoryStore | Burst | 116.4 | 4,200 | 0.375 / 0.917 | 7,987,220 |
+| MemoryStore | Rolling | 34.0 | 4,200 | 0.292 / 0.417 | 10,135,776 |
+| RedisStore | Burst | 81.7 | 0 | 40.500 / 52.167 | 334,763 |
+| RedisStore | Rolling | 23.4 | 0 | 40.042 / 50.542 | 347,240 |
+
+With the 60-second replay window, the rolling workload retained three
+groups at a time. From 30,000 through 100,000 sessions processed, Memory
+stayed within 33.96–33.98 MiB and Redis within 23.3–23.4 MiB. The probe
+checks the Redis balance, plan, reference and receipt counts at each tick.
+Both backends processed 200,000 cleanup entries per run. Each session
+contributed one marker check and one receipt removal.
+
+Memory figures measure net live allocations above the empty store using
+`stats_alloc`, excluding preallocated timing buffers. Dropping the store
+released the last 4,200 bytes. Redis figures sum `MEMORY USAGE SAMPLES 0`
+for the six accounting keys, excluding the namespace clock. All six keys
+disappeared. These measurements omit process overhead and can miss
+temporary peaks between samples. Allocation instrumentation adds work
+to the timed calls.
+
+The plateau depends on keeping up with sweeps. This serial experiment
+doesn't measure a cleanup backlog, concurrent traffic, abandoned active
+grants or sessions with many receipts.
+
+## Sliding window precision
+
+Run this deterministic comparison from the repository root.
+
+```sh
+cargo test --release --locked -p calcugator --all-features \
+  --test sliding compare_precision -- --nocapture
+```
+
+The [test](../tests/sliding.rs) replays 20,000
+requests for each slice count. The window allows 20 units in ten seconds.
+The time between requests ranges from 0 to 1,199 ms. Each request reserves
+one to five units and settles immediately for zero to its maximum.
+
+Within each run, the exact and rotating stores charge only requests that
+both admit. An exact-only admission is refunded immediately and counts
+as an extra denial. The denominator therefore varies with the accepted
+history. A separate list of timestamps checks the exact balance.
+
+| Slices | Slice width | Extra denials | Exact admissions | Extra denial rate |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 5 s | 7,088 | 19,022 | 37.26% |
+| 5 | 2 s | 3,355 | 16,837 | 19.93% |
+| 10 | 1 s | 1,652 | 15,720 | 10.51% |
+| 20 | 500 ms | 833 | 15,117 | 5.51% |
+| 100 | 100 ms | 158 | 14,592 | 1.08% |
+
+No rotating store admitted a request that its exact counterpart denied.
+These rates depend on the workload. For sparse traffic, exact timestamps
+can use fewer counters than the configured slice limit. For frequent
+small charges, rotating counters bound the number of active entries.
+
+## Contention
+
+Workers divide a fixed amount of work equally. Timing starts after the
+workers reach a barrier and includes releasing them and joining them.
+Each round uses a fresh client.
+
+| Work per round | One worker (ns/op) | Four workers (ns/op) |
+| --- | ---: | ---: |
+| 100,000 dispatch and finish pairs on one reservation | 36 (31–47) | 127 (121–132) |
+| 4,000 four-payer reservations on one store, one call each | 491 (473–528) | 1,743 (1,672–1,787) |
+
+The workers contend on one store. This probe includes thread scheduling
+and doesn't isolate the time spent waiting for a lock.
+
+## Redis admission
+
+The same run used Redis 8.12.2 over loopback. Each round measures 50
+standalone ID issuances and 50 sets of three four-payer admissions.
+Clients share a warm connection. One starts with an empty timestamp
+cache for every admission. The reused client reserves both static and
+published payers. The probe rotates the order, excludes client creation
+and publication, and waits for the full refund outside each timed interval.
+
+| Operation | Time (µs) |
+| --- | ---: |
+| Standalone ID issuance | 32.1 (31.2–32.8) |
+| Fresh client, static | 77.9 (76.7–78.6) |
+| Reused client, static | 44.6 (44.0–45.3) |
+| Reused client, published | 49.1 (48.4–50.0) |
+
+The first call reads the Redis clock. Later calls can reuse that timestamp
+for up to a second, saving one round trip. Each call generates a fresh
+nonce. The probe uses a ten-second request timeout. Sparse traffic,
+concurrent clock refreshes, network latency and Redis load can change
+the result.

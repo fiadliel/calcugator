@@ -1,0 +1,574 @@
+//! Retryable, asynchronous quota reservations with store-owned expiry.
+//! One worker owns each ID. Retrying an RPC never authorizes duplicate work.
+
+pub use crate::Error;
+use crate::ReserveError;
+use crate::{Bucket, BucketConfig, Buckets, MemoryHold};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+
+/// Globally unique within the backend. Never recycle an ID for new work.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ReservationId {
+    /// Backend clock at issuance in milliseconds. Immutable part of the ID.
+    pub issued_ms: u64,
+    /// Unique per operation, generated before the first reservation attempt.
+    pub nonce: u128,
+}
+
+/// Maximum age for first admission. Longer leases extend receipt retention.
+pub const REPLAY_WINDOW: Duration = Duration::from_secs(60);
+
+/// Maximum lease duration in both stores, in whole milliseconds.
+pub const MAX_LEASE_TTL: Duration = Duration::from_millis(u32::MAX as u64);
+
+pub(crate) fn validate_ttl(ttl: Duration) -> Result<(), Error> {
+    if ttl.is_zero() || ttl > MAX_LEASE_TTL || !ttl.subsec_nanos().is_multiple_of(1_000_000) {
+        return Err(Error::InvalidDuration);
+    }
+    Ok(())
+}
+
+impl ReservationId {
+    fn cutoff(self) -> Duration {
+        Duration::from_millis(self.issued_ms) + REPLAY_WINDOW
+    }
+
+    fn validate(self, now: Duration) -> Result<(), Error> {
+        if now < Duration::from_millis(self.issued_ms) || now >= self.cutoff() {
+            return Err(Error::OutsideWindow);
+        }
+        Ok(())
+    }
+}
+
+/// The entire request is immutable across attempts, including settlement retries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Request<K> {
+    /// Chosen before the first attempt so a lost reply can be recovered.
+    pub id: ReservationId,
+    /// Positive whole milliseconds up to [`MAX_LEASE_TTL`], starting at admission.
+    pub ttl: Duration,
+    /// Maximum debit for every payer.
+    pub amounts: BTreeMap<K, u64>,
+    /// Expected published plans. Omit keys that use static policies.
+    pub configs: BTreeMap<K, BucketConfig>,
+}
+
+// A configuration for an absent payer cannot be represented in the Redis
+// payer tuples. Both stores reject it before looking up a replay receipt.
+pub(crate) fn extra_config<'a, K: Ord>(
+    amounts: &BTreeMap<K, u64>,
+    configs: &'a BTreeMap<K, BucketConfig>,
+) -> Option<&'a K> {
+    configs.keys().find(|key| !amounts.contains_key(*key))
+}
+
+impl<K: Bucket> Request<K> {
+    pub(crate) fn validate(&self) -> Result<(), ReserveError<K>> {
+        validate_ttl(self.ttl)?;
+        if let Some(key) = extra_config(&self.amounts, &self.configs) {
+            return Err(ReserveError::denied(key, crate::Recovery::RefreshPlan));
+        }
+        Ok(())
+    }
+}
+
+/// Terminal receipts are retained for the entire replay window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    /// The original usage report was accepted.
+    Settled,
+    /// Expiry charges maximum usage and releases concurrency slots on sweep.
+    Expired,
+}
+
+/// Result of either a new reservation or a replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum Status {
+    /// Remaining time at the store. Count from the start of this RPC locally
+    /// and allow a safety margin for clock drift before dispatching.
+    Open {
+        /// Replays do not extend the deadline.
+        remaining: Duration,
+    },
+    /// No more work may start under this ID.
+    Closed(Outcome),
+}
+
+/// Atomic, retryable operations. Implementations must serialize changes across
+/// all payers and the reservation record. Dropping an RPC future can lose
+/// its reply even when the change has committed.
+pub trait QuotaStore<K>: Send + Sync {
+    /// Reserve once or return the existing status. Only an open lease
+    /// permits work, and only for the original worker.
+    fn reserve(
+        &self,
+        request: &Request<K>,
+    ) -> impl Future<Output = Result<Status, ReserveError<K>>> + Send;
+
+    /// Close once with a complete usage report. An identical retry returns
+    /// the same outcome. At the deadline expiry wins, even before a sweep.
+    fn settle(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> impl Future<Output = Result<Outcome, Error>> + Send;
+
+    /// Process at most `limit` due holds, stale receipts or idle buckets and return the count.
+    /// The caller must schedule repeated sweeps independently of workers.
+    fn sweep(&self, limit: NonZeroUsize) -> impl Future<Output = Result<usize, Error>> + Send;
+}
+
+/// Immutable settlement payload. Retry by sending this same report again.
+pub struct Report<K, S> {
+    store: Arc<S>,
+    request: Request<K>,
+    usage: BTreeMap<K, u64>,
+}
+
+impl<K, S: QuotaStore<K>> Report<K, S> {
+    /// Submit the original request and final usage.
+    ///
+    /// # Errors
+    /// Propagates backend and protocol errors.
+    pub async fn send(&self) -> Result<Outcome, Error> {
+        self.store.settle(&self.request, &self.usage).await
+    }
+}
+
+impl<K: Bucket> Report<K, MemoryStore<K>> {
+    /// Settle immediately on the in-process backend.
+    ///
+    /// # Errors
+    /// Propagates the same errors as asynchronous settlement.
+    pub fn send_now(&self) -> Result<Outcome, Error> {
+        self.store.settle_now(&self.request, &self.usage)
+    }
+}
+
+pub(crate) mod reservation;
+
+type Close<K> = Box<dyn FnOnce(BTreeMap<K, u64>) + Send + Sync>;
+
+/// A single dispatch right. Dropping without a usage report charges the maximum.
+/// The close handler must never panic or block on network I/O.
+#[must_use]
+pub struct Lease<K> {
+    pub(crate) configs: BTreeMap<K, BucketConfig>,
+    amounts: BTreeMap<K, u64>,
+    close: Option<Close<K>>,
+    deadline: Deadline,
+}
+
+pub(crate) enum Deadline {
+    Real(std::time::Instant),
+    Manual(Box<dyn Fn() -> Duration + Send + Sync>),
+}
+
+impl<K: Bucket + Send + Sync + 'static> Lease<K> {
+    pub(crate) fn with_close(
+        amounts: BTreeMap<K, u64>,
+        deadline: Deadline,
+        close: impl FnOnce(BTreeMap<K, u64>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            amounts,
+            configs: BTreeMap::new(),
+            deadline,
+            close: Some(Box::new(close)),
+        }
+    }
+
+    /// Acquire once and retry one ambiguous reply with identical terms.
+    /// Only call once per ID. The close handler can settle locally or enqueue a report.
+    ///
+    /// # Errors
+    /// Rejects closed leases and propagates denials and backend errors.
+    /// An ambiguous first attempt never becomes a definitive denial.
+    pub async fn acquire<S: QuotaStore<K> + 'static>(
+        store: Arc<S>,
+        request: Request<K>,
+        close: impl FnOnce(Report<K, S>) + Send + Sync + 'static,
+    ) -> Result<Self, ReserveError<K>> {
+        let mut started = std::time::Instant::now();
+        let reply = match store.reserve(&request).await {
+            Err(ReserveError::Failed(Error::Unavailable)) => {
+                started = std::time::Instant::now();
+                match store.reserve(&request).await {
+                    Err(ReserveError::Denied { .. }) => return Err(Error::Unavailable.into()),
+                    result => result?,
+                }
+            }
+            result => result?,
+        };
+        let Status::Open { remaining } = reply else {
+            return Err(Error::Closed.into());
+        };
+        let deadline = started
+            .checked_add(remaining)
+            .ok_or(Error::InvalidDuration)?;
+        let configs = request.configs.clone();
+        let mut lease = Self::with_close(
+            request.amounts.clone(),
+            Deadline::Real(deadline),
+            move |usage| {
+                close(Report {
+                    store,
+                    request,
+                    usage,
+                });
+            },
+        );
+        lease.configs = configs;
+        if lease.remaining().is_zero() {
+            lease.settle(|_, _| 0);
+            return Err(Error::Closed.into());
+        }
+        Ok(lease)
+    }
+
+    /// Conservative time available from the start of the successful RPC.
+    /// Allow a clock margin and check again before each external dispatch.
+    #[must_use]
+    pub fn remaining(&self) -> Duration {
+        match &self.deadline {
+            Deadline::Real(at) => at.saturating_duration_since(std::time::Instant::now()),
+            Deadline::Manual(remaining) => remaining(),
+        }
+    }
+
+    /// Report actual usage for every reserved payer. If any amount is invalid,
+    /// charge the full lease. A panic while computing usage also keeps the debit.
+    pub fn settle(mut self, usage: impl Fn(&K, u64) -> u64) {
+        let mut report = BTreeMap::new();
+        for (key, &max) in &self.amounts {
+            let used = usage(key, max);
+            if used > max {
+                return;
+            }
+            report.insert(key.clone(), used);
+        }
+        if let Some(close) = self.close.take() {
+            close(report);
+        }
+    }
+}
+
+impl<K> Drop for Lease<K> {
+    fn drop(&mut self) {
+        if let Some(close) = self.close.take() {
+            close(std::mem::take(&mut self.amounts));
+        }
+    }
+}
+
+enum Phase<K: Bucket> {
+    Open(MemoryHold<K>),
+    Settled(BTreeMap<K, u64>),
+    Expired,
+}
+
+struct Record<K: Bucket> {
+    request: Request<K>,
+    deadline: Duration,
+    phase: Phase<K>,
+}
+
+struct State<K: Bucket> {
+    now: Duration,
+    buckets: Arc<Buckets<K>>,
+    records: BTreeMap<ReservationId, Record<K>>,
+    // Include terminal receipts, even when the entire hold was refunded.
+    references: BTreeMap<K, usize>,
+    deadlines: BTreeSet<(Duration, ReservationId)>,
+}
+
+/// Deterministic reference backend. Time only moves via [`Self::advance`].
+/// Sweep also evicts stale receipts. All operations complete on first poll.
+pub struct MemoryStore<K: Bucket>(Mutex<State<K>>);
+
+impl<K: Bucket> Default for MemoryStore<K> {
+    fn default() -> Self {
+        Self(Mutex::new(State {
+            now: Duration::ZERO,
+            buckets: Buckets::new(),
+            records: BTreeMap::new(),
+            references: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+        }))
+    }
+}
+
+impl<K: Bucket> MemoryStore<K> {
+    fn lock(&self) -> Result<MutexGuard<'_, State<K>>, Error> {
+        self.0.lock().map_err(|_| Error::Unavailable)
+    }
+
+    /// Activate a grant on the manual clock.
+    ///
+    /// # Errors
+    /// Rejects closed, expired or invalid grants and unavailable accounting.
+    pub fn create_grant(&self, key: K) -> Result<(), Error> {
+        self.lock()?.buckets.create_grant(key)
+    }
+
+    /// Publish a plan for future reservations. Existing leases keep their terms.
+    ///
+    /// # Errors
+    /// Rejects stale or conflicting revisions, changes of policy kind or
+    /// window geometry, and unavailable accounting.
+    pub fn publish(&self, key: K, config: BucketConfig) -> Result<(), Error> {
+        self.lock()?.buckets.publish(key, config)
+    }
+
+    /// Permanently reject new work for this allowance. Existing leases can settle.
+    ///
+    /// # Errors
+    /// Rejects other policies and unavailable accounting.
+    pub fn close_allowance(&self, key: K) -> Result<(), Error> {
+        self.lock()?.buckets.close_allowance(key)
+    }
+
+    /// Retire a closed allowance. Sweep and retry if receipts still exist.
+    ///
+    /// # Errors
+    /// Rejects active keys and unavailable accounting.
+    pub fn retire_allowance(&self, key: &K) -> Result<bool, Error> {
+        let state = self.lock()?;
+        state
+            .buckets
+            .retire_allowance(key, state.references.contains_key(key))
+    }
+
+    /// Issue an ID using the store clock and a unique caller-provided nonce.
+    ///
+    /// # Errors
+    /// Fails if the clock is out of range or accounting is unavailable.
+    pub fn issue(&self, nonce: u128) -> Result<ReservationId, Error> {
+        let issued_ms = self
+            .lock()?
+            .now
+            .as_millis()
+            .try_into()
+            .map_err(|_| Error::InvalidDuration)?;
+        Ok(ReservationId { issued_ms, nonce })
+    }
+
+    /// Advance the backend clock, refill tokens and reset elapsed windows.
+    /// Due holds still exclude token refill and occupy slots until swept.
+    ///
+    /// # Errors
+    /// Returns an error on clock overflow or poisoned accounting state.
+    pub fn advance(&self, elapsed: Duration) -> Result<(), Error> {
+        let mut state = self.lock()?;
+        let now = state
+            .now
+            .checked_add(elapsed)
+            .ok_or(Error::InvalidDuration)?;
+        state
+            .buckets
+            .advance_to(now, 0)
+            .map_err(|_| Error::Unavailable)?;
+        state.now = now;
+        Ok(())
+    }
+
+    /// Inspect free capacity. A poisoned store reports zero.
+    #[must_use]
+    pub fn available(&self, key: &K) -> u64 {
+        self.lock().map_or(0, |state| state.buckets.available(key))
+    }
+}
+
+impl<K: Bucket> Record<K> {
+    // A replay cannot extend retention by supplying a different TTL.
+    fn cutoff(&self) -> Duration {
+        self.request.id.cutoff().max(self.deadline)
+    }
+
+    fn status(&self, request: &Request<K>, now: Duration) -> Result<Status, Error> {
+        if now >= self.cutoff() {
+            return Err(Error::OutsideWindow);
+        }
+        if self.request != *request {
+            return Err(Error::Conflict);
+        }
+        Ok(match self.phase {
+            Phase::Settled(_) => Status::Closed(Outcome::Settled),
+            Phase::Open(_) if now < self.deadline => Status::Open {
+                remaining: self.deadline.saturating_sub(now),
+            },
+            Phase::Open(_) | Phase::Expired => Status::Closed(Outcome::Expired),
+        })
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "The reference backend commits on first poll, never at future construction"
+)]
+impl<K: Bucket + Send + Sync> QuotaStore<K> for MemoryStore<K> {
+    async fn reserve(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
+        let mut state = self.lock()?;
+        request.validate()?;
+        if let Some(record) = state.records.get(&request.id) {
+            return record.status(request, state.now).map_err(Into::into);
+        }
+        request.id.validate(state.now)?;
+        let deadline = state
+            .now
+            .checked_add(request.ttl)
+            .ok_or(Error::InvalidDuration)?;
+        let hold = state
+            .buckets
+            .reserve_configured(request.amounts.clone(), &request.configs)?;
+        for key in request.amounts.keys() {
+            if matches!(
+                key.policy(),
+                crate::Policy::Allowance { .. } | crate::Policy::Grant { .. }
+            ) {
+                *state.references.entry(key.clone()).or_default() += 1;
+            }
+        }
+        state.deadlines.insert((deadline, request.id));
+        state.records.insert(
+            request.id,
+            Record {
+                request: request.clone(),
+                deadline,
+                phase: Phase::Open(hold),
+            },
+        );
+        Ok(Status::Open {
+            remaining: deadline.saturating_sub(state.now),
+        })
+    }
+
+    async fn settle(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> Result<Outcome, Error> {
+        self.settle_now(request, usage)
+    }
+    async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
+        self.sweep_now(limit)
+    }
+}
+
+impl<K: Bucket> MemoryStore<K> {
+    /// Commit the same report synchronously from a local cleanup handler.
+    ///
+    /// # Errors
+    /// Reports invalid usage, expired IDs, conflicting replays or store failure.
+    pub fn settle_now(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> Result<Outcome, Error> {
+        let mut state = self.lock()?;
+        let now = state.now;
+        validate_ttl(request.ttl)?;
+        if extra_config(&request.amounts, &request.configs).is_some() {
+            return Err(Error::RevisionConflict);
+        }
+        let Some(record) = state.records.get_mut(&request.id) else {
+            request.id.validate(now)?;
+            return Err(Error::Unknown);
+        };
+        if let Status::Closed(outcome) = record.status(request, now)? {
+            if let Phase::Settled(original) = &record.phase
+                && original != usage
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(outcome);
+        }
+        if usage.len() != request.amounts.len()
+            || request
+                .amounts
+                .iter()
+                .any(|(key, max)| usage.get(key).is_none_or(|used| used > max))
+        {
+            return Err(Error::InvalidUsage);
+        }
+        let Phase::Open(hold) = &mut record.phase else {
+            return Err(Error::Unavailable);
+        };
+        hold.try_settle(|key, _| usage[key])
+            .ok_or(Error::Unavailable)?;
+        record.phase = Phase::Settled(usage.clone());
+        let deadline = record.deadline;
+        let cutoff = record.cutoff();
+        state.deadlines.remove(&(deadline, request.id));
+        state.deadlines.insert((cutoff, request.id));
+        Ok(Outcome::Settled)
+    }
+
+    /// Reclaim due entries without scheduling a task.
+    ///
+    /// # Errors
+    /// Reports an unavailable store.
+    pub fn sweep_now(&self, limit: NonZeroUsize) -> Result<usize, Error> {
+        let mut state = self.lock()?;
+        let mut count = 0;
+        while count < limit.get() {
+            let Some(&(deadline, id)) = state.deadlines.first() else {
+                break;
+            };
+            if deadline > state.now {
+                break;
+            }
+            let record = state.records.get_mut(&id).ok_or(Error::Unavailable)?;
+            if let Phase::Open(hold) = &mut record.phase {
+                hold.release(std::iter::repeat(0))
+                    .ok_or(Error::Unavailable)?;
+                record.phase = Phase::Expired;
+            }
+            let cutoff = record.cutoff();
+            state.deadlines.pop_first();
+            if state.now >= cutoff {
+                let removed = state.records.remove(&id).ok_or(Error::Unavailable)?;
+                for key in removed.request.amounts.keys() {
+                    if let Some(count) = state.references.get_mut(key) {
+                        *count -= 1;
+                        if *count == 0 {
+                            state.references.remove(key);
+                            if let crate::Policy::Grant {
+                                create_before_ms, ..
+                            } = key.policy()
+                            {
+                                state
+                                    .buckets
+                                    .0
+                                    .lock()
+                                    .map_err(|_| Error::Unavailable)?
+                                    .last_receipt(key, create_before_ms);
+                            }
+                        }
+                    }
+                }
+            } else {
+                state.deadlines.insert((cutoff, id));
+            }
+            count += 1;
+        }
+        if count < limit.get() {
+            count += state
+                .buckets
+                .0
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .sweep_grants(limit.get() - count, |key| {
+                    state.references.contains_key(key)
+                });
+        }
+        Ok(count)
+    }
+}

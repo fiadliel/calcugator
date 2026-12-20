@@ -1,0 +1,356 @@
+use crate::{
+    Bucket, BucketConfig, Buckets, Capabilities, Charge, Error, Lease, MemoryHold, QuotaAdmin,
+    Reservation, ReserveError, leases::Deadline,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Reserve capacity through either high-level client.
+///
+/// Each reservation owns its settlement. Drop it when work ends. The memory
+/// client settles immediately and the Redis client queues a report.
+/// Add a separate [`QuotaAdmin`] bound to manage plans and allowances.
+///
+/// ```compile_fail,E0599
+/// use calcugator::{Bucket, QuotaAdmin, QuotaClient};
+///
+/// async fn handler<K: Bucket>(client: &impl QuotaClient<K>, key: K) {
+///     client.close_allowance(key).await.unwrap();
+/// }
+/// ```
+pub trait QuotaClient<K: Bucket>: Send + Sync {
+    /// Reserve one static bucket with the same debit and dispatch limit.
+    fn reserve_one(
+        &self,
+        key: K,
+        limit: [u64; 1],
+    ) -> impl Future<Output = Result<Reservation<K, 1>, ReserveError<K>>> + Send {
+        self.reserve(BTreeMap::from([(key, limit[0])]), limit)
+    }
+
+    /// Reserve all static payers atomically. Metered amounts must match their limits.
+    fn reserve<const N: usize>(
+        &self,
+        amounts: BTreeMap<K, u64>,
+        limits: [u64; N],
+    ) -> impl Future<Output = Result<Reservation<K, N>, ReserveError<K>>> + Send {
+        self.reserve_configured(amounts, limits, BTreeMap::new())
+    }
+
+    /// Reserve with the expected plan for each published key. Omit static
+    /// keys from `configs`. A plan mismatch identifies the payer to refresh.
+    fn reserve_configured<const N: usize>(
+        &self,
+        amounts: BTreeMap<K, u64>,
+        limits: [u64; N],
+        configs: BTreeMap<K, BucketConfig>,
+    ) -> impl Future<Output = Result<Reservation<K, N>, ReserveError<K>>> + Send;
+}
+
+pub(crate) const MARGIN: Duration = Duration::from_millis(100);
+
+// Only the owning Lease can close a local hold. There is no network reply
+// to replay, so keep live deadlines and skip terminal receipts.
+type Ticket = (Duration, u64);
+
+struct Local<K: Bucket> {
+    buckets: Arc<Buckets<K>>,
+    holds: BTreeMap<Ticket, MemoryHold<K>>,
+    next: u64,
+    start: Option<(Instant, Duration)>,
+    now: Duration,
+}
+
+impl<K: Bucket> Local<K> {
+    fn refresh(&mut self) -> Result<(), Error> {
+        if let Some((start, epoch)) = self.start {
+            self.advance_to(epoch.checked_add(start.elapsed()).ok_or(Error::Internal)?)?;
+        }
+        Ok(())
+    }
+
+    fn advance_to(&mut self, now: Duration) -> Result<(), Error> {
+        self.buckets.advance_to(now, 4)?;
+        self.now = now;
+        Ok(())
+    }
+
+    fn sweep(&mut self, limit: usize) {
+        for _ in 0..limit {
+            if self
+                .holds
+                .first_key_value()
+                .is_none_or(|((deadline, _), _)| *deadline > self.now)
+            {
+                break;
+            }
+            // MemoryHold drop releases capacity without refunding usage.
+            self.holds.pop_first();
+        }
+    }
+
+    fn open(
+        &mut self,
+        amounts: BTreeMap<K, u64>,
+        configs: &BTreeMap<K, BucketConfig>,
+        ttl: Duration,
+    ) -> Result<Ticket, ReserveError<K>> {
+        self.refresh()?;
+        self.sweep(4);
+        let deadline = self.now.checked_add(ttl).ok_or(Error::Internal)?;
+        self.next = self.next.checked_add(1).ok_or(Error::Internal)?;
+        let ticket = (deadline, self.next);
+        self.holds
+            .insert(ticket, self.buckets.reserve_configured(amounts, configs)?);
+        Ok(ticket)
+    }
+
+    fn close(&mut self, ticket: Ticket, usage: &BTreeMap<K, u64>) {
+        if self.refresh().is_ok()
+            && let Some(mut hold) = self.holds.remove(&ticket)
+            && self.now < ticket.0
+        {
+            let _ = hold.try_settle(|key, maximum| usage.get(key).copied().unwrap_or(maximum));
+        }
+    }
+}
+
+/// A process-local quota client. Share one instance across requests.
+///
+/// Each reservation gets a fresh local ticket and a lease that defaults to 60 seconds. The client
+/// advances the clock before admission and settlement, drains due records
+/// during admission, and settles synchronously when the reservation drops.
+pub struct MemoryClient<K: Bucket> {
+    local: Arc<Mutex<Local<K>>>,
+    charge: fn(&K) -> Charge,
+    ttl: Duration,
+}
+
+impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
+    /// Start with full buckets. Map each payer to a meter or a fixed fee.
+    #[must_use]
+    pub fn new(charge: fn(&K) -> Charge) -> Self {
+        Self::with_clock(charge, Some(Instant::now()))
+    }
+
+    /// Use one manual clock for store updates and dispatch deadlines.
+    /// Only [`Self::advance`] moves time forward.
+    #[must_use]
+    pub fn manual(charge: fn(&K) -> Charge) -> Self {
+        Self::with_clock(charge, None)
+    }
+
+    fn with_clock(charge: fn(&K) -> Charge, start: Option<Instant>) -> Self {
+        // Anchor window boundaries to UTC once. Lease time stays monotonic.
+        let now = start.map_or(Duration::ZERO, |_| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+        });
+        Self {
+            local: Arc::new(Mutex::new(Local {
+                buckets: Buckets::starting_at(now),
+                holds: BTreeMap::new(),
+                next: 0,
+                start: start.map(|instant| (instant, now)),
+                now,
+            })),
+            charge,
+            ttl: Duration::from_secs(60),
+        }
+    }
+
+    /// Set the lifetime of future leases on either clock.
+    ///
+    /// # Errors
+    /// The TTL must exceed the 100 ms dispatch margin and be a whole number
+    /// of milliseconds up to [`crate::leases::MAX_LEASE_TTL`].
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> std::result::Result<Self, Error> {
+        crate::leases::validate_ttl(ttl)?;
+        if ttl <= MARGIN {
+            return Err(Error::InvalidDuration);
+        }
+        self.ttl = ttl;
+        Ok(self)
+    }
+
+    /// Publish a new plan for one key. An identical retry has no effect.
+    /// Use [`Self::reserve_configured`] for subsequent requests to this key.
+    ///
+    /// # Errors
+    /// Rejects stale or conflicting revisions, changes of policy kind or
+    /// window geometry, and unavailable accounting.
+    pub fn publish(&self, key: K, config: BucketConfig) -> std::result::Result<(), Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh().map_err(|_| Error::Unavailable)?;
+        local.buckets.publish(key, config)
+    }
+
+    /// Activate a grant using the client's clock.
+    ///
+    /// # Errors
+    /// Rejects closed, expired or invalid grants and unavailable accounting.
+    pub fn create_grant(&self, key: K) -> std::result::Result<(), Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh().map_err(|_| Error::Unavailable)?;
+        local.buckets.create_grant(key)
+    }
+
+    /// Permanently reject new work for this allowance. Existing leases can settle.
+    ///
+    /// # Errors
+    /// Rejects other policies and unavailable accounting.
+    pub fn close_allowance(&self, key: K) -> std::result::Result<(), Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh().map_err(|_| Error::Unavailable)?;
+        local.buckets.close_allowance(key)
+    }
+
+    /// Remove the plan and balance once all local debits settle or expire.
+    /// Local clients retain no replay receipts. Retry if this returns false.
+    ///
+    /// # Errors
+    /// Rejects active keys and unavailable accounting.
+    pub fn retire_allowance(&self, key: &K) -> std::result::Result<bool, Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh().map_err(|_| Error::Unavailable)?;
+        local.sweep(256);
+        local.buckets.retire_allowance(key, false)
+    }
+
+    /// Advance the manual clock and reclaim up to 256 due records.
+    ///
+    /// # Errors
+    /// Rejects automatic clocks, clock overflow and unavailable accounting.
+    pub fn advance(&self, elapsed: Duration) -> Result<(), Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Internal)?;
+        if local.start.is_some() {
+            return Err(Error::Internal);
+        }
+        let now = local.now.checked_add(elapsed).ok_or(Error::Internal)?;
+        local.advance_to(now)?;
+        local.sweep(256);
+        Ok(())
+    }
+
+    /// Free units at the last clock update. Returns zero on store failure.
+    #[must_use]
+    pub fn available(&self, key: &K) -> u64 {
+        self.local
+            .lock()
+            .map_or(0, |local| local.buckets.available(key))
+    }
+
+    /// Reserve one bucket with the same amount as the sole resource limit.
+    /// Map the bucket to `Charge::Meter(0)` to refund unused units, or
+    /// `Charge::Fixed` to report the full amount.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::reserve`].
+    pub async fn reserve_one(
+        &self,
+        key: K,
+        limit: [u64; 1],
+    ) -> Result<Reservation<K, 1>, ReserveError<K>> {
+        self.reserve(BTreeMap::from([(key, limit[0])]), limit).await
+    }
+
+    /// Reserve all payers together. Metered amounts must match their limits.
+    ///
+    /// # Errors
+    /// Preserves quota denials and retry hints. Invalid mappings, exhausted
+    /// IDs and store failures reject admission before dispatch.
+    pub async fn reserve<const N: usize>(
+        &self,
+        amounts: BTreeMap<K, u64>,
+        limits: [u64; N],
+    ) -> Result<Reservation<K, N>, ReserveError<K>> {
+        self.reserve_configured(amounts, limits, BTreeMap::new())
+            .await
+    }
+
+    /// Reserve with the expected plan for each published key. Omit static
+    /// keys from `configs`. Published charge mappings override the default.
+    ///
+    /// # Errors
+    /// Returns [`crate::Recovery::RefreshPlan`] on a missing, extra or mismatched plan.
+    /// Other errors match [`Self::reserve`].
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "Match Redis and acquire only when polled"
+    )]
+    pub async fn reserve_configured<const N: usize>(
+        &self,
+        amounts: BTreeMap<K, u64>,
+        limits: [u64; N],
+        configs: BTreeMap<K, BucketConfig>,
+    ) -> Result<Reservation<K, N>, ReserveError<K>> {
+        if let Some(key) = crate::leases::extra_config(&amounts, &configs) {
+            return Err(ReserveError::denied(key, crate::Recovery::RefreshPlan));
+        }
+        let deadline = Instant::now()
+            .checked_add(self.ttl)
+            .ok_or(Error::Internal)?;
+        let local = self.local.clone();
+        let debits = amounts.clone();
+        let mut state = local.lock().map_err(|_| Error::Internal)?;
+        let ticket = state.open(debits, &configs, self.ttl)?;
+        let deadline = if state.start.is_none() {
+            let clock = local.clone();
+            Deadline::Manual(Box::new(move || {
+                clock
+                    .lock()
+                    .map_or(Duration::ZERO, |state| ticket.0.saturating_sub(state.now))
+            }))
+        } else {
+            Deadline::Real(deadline)
+        };
+        drop(state);
+        let mut lease = Lease::with_close(amounts, deadline, move |usage| {
+            if let Ok(mut state) = local.lock() {
+                state.close(ticket, &usage);
+            }
+        });
+        lease.configs = configs;
+        Reservation::new(lease, limits, MARGIN, self.charge).map_err(Into::into)
+    }
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "Administration takes effect on first poll"
+)]
+impl<K: Bucket + Send + Sync + 'static> QuotaAdmin<K> for MemoryClient<K> {
+    const CAPABILITIES: Capabilities = Capabilities::MEMORY;
+
+    async fn publish(&self, key: K, plan: BucketConfig) -> Result<(), Error> {
+        self.publish(key, plan)
+    }
+
+    async fn create_grant(&self, key: K) -> Result<(), Error> {
+        self.create_grant(key)
+    }
+
+    async fn close_allowance(&self, key: K) -> Result<(), Error> {
+        self.close_allowance(key)
+    }
+
+    async fn retire_allowance(&self, key: &K) -> Result<bool, Error> {
+        self.retire_allowance(key)
+    }
+}
+
+impl<K: Bucket + Send + Sync + 'static> QuotaClient<K> for MemoryClient<K> {
+    fn reserve_configured<const N: usize>(
+        &self,
+        amounts: BTreeMap<K, u64>,
+        limits: [u64; N],
+        configs: BTreeMap<K, BucketConfig>,
+    ) -> impl Future<Output = Result<Reservation<K, N>, ReserveError<K>>> + Send {
+        self.reserve_configured(amounts, limits, configs)
+    }
+}

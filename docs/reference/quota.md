@@ -1,0 +1,426 @@
+# Shared quota reference
+
+The experimental `calcugator` crate reserves capacity in one or more
+buckets. A bucket tracks the available units for one payer, such as a
+tenant. A lease holds the reserved units until settlement or expiry.
+
+## Backend capabilities
+
+Check `Capabilities::MEMORY.validate(policy)` or
+`Capabilities::REDIS.validate(policy)` at startup. Unsupported limits
+return `Error::InvalidBucket`. For generic administration, use
+`QuotaAdmin<K>::CAPABILITIES` and await `publish`. Request handlers only
+need `QuotaStore<K>` for reservation, settlement and cleanup.
+
+| Limit | Memory | Redis |
+| --- | --- | --- |
+| Capacity, refill rate and debit | `u64::MAX` | `u32::MAX` |
+| Maximum explicit sweep batch | Caller limit | 256 |
+| Exact sliding timestamps | Yes | No |
+| Rotating slices | Up to `u32::MAX` | Up to 256 |
+| Slice width resolution | Nanoseconds | Whole milliseconds |
+
+## Clients
+
+Use `&impl QuotaClient<K>` to write one function for both backends.
+The trait provides `reserve_one`, `reserve` and `reserve_configured`.
+For code that also manages plans and allowances, use
+`&(impl QuotaClient<K> + QuotaAdmin<K>)`. The second bound adds `create_grant`,
+`publish`, `close_allowance` and `retire_allowance`. Await these methods in generic
+code. The concrete `MemoryClient` provides synchronous administration
+methods. These bounds restrict generic code. Both concrete clients still
+support administration.
+
+See the [agent session example](../../examples/agent_session.rs)
+for a shared caller. Keep manual clock advancement, Redis sweeping and
+shutdown in the code that owns the backend.
+
+Use one client per shared quota policy. Both clients accept a function
+that maps payer keys to charges. Each call to `reserve(amounts, limits)`
+creates a separate reservation. The Redis client retries one ambiguous
+reservation with the same ID. If the result remains uncertain, stop
+the operation.
+
+| Client | Clock and cleanup | Settlement |
+| --- | --- | --- |
+| `MemoryClient::new` | Advances elapsed time before reserve and settlement. Sweeps up to four due records per admission. | Synchronous. Leases default to 60 seconds. |
+| `MemoryClient::manual` | `advance` moves both the store and dispatch clocks and sweeps up to 256 records. | Same as the automatic client. |
+| `redis::RedisClient::new` | Uses Redis time. Schedule `RedisStore::sweep` independently. | Spawns a Tokio task with two attempts of up to 350 ms each within 800 ms. |
+
+Both clients support `reserve_one(key, [amount])` for one bucket and one
+resource. The amount sets both the bucket debit and the dispatch limit.
+Use `Charge::Meter(0)` to refund unused units or `Charge::Fixed` to report
+the whole debit. For multiple buckets, use one `reserve` call so a denial
+leaves all balances unchanged.
+
+All clients reserve a 100 ms dispatch margin. Set the memory lease lifetime
+with `MemoryClient::new(charge).with_lease_ttl(duration)?` or the same method
+on a manual client. The lifetime must exceed the dispatch margin.
+
+Pass the request timeout to `RedisClient::new`. By default the client adds
+900 ms for dispatch and settlement. If delivery fails, the store applies maximum usage
+at expiry. Sweeping returns concurrency slots. Both clients accept whole
+milliseconds up to a total lease lifetime of `u32::MAX` milliseconds
+(about 49 days). A longer lease delays recovery after a worker crash.
+
+## Bucket policies
+
+Implement `Bucket::policy` with a stable default for each key. Use separate
+keys to apply several limits to the same usage meter. For example, a shop
+can spend product credits against both a purchased allowance and a daily
+cap. Reserve both keys together and map each to `Charge::Meter(0)`.
+
+| Policy | When capacity returns |
+| --- | --- |
+| `Allowance { capacity }` | Settlement returns unused units. Spent units stay spent for the lifetime of the store. |
+| `Grant { capacity, create_before_ms }` | An [explicit grant](#session-grants) spends like an allowance. Closed grants can be deleted completely. |
+| `TokenBucket { capacity, refill_per_sec }` | Each whole second restores spent units up to capacity minus outstanding holds. A zero rate disables refill. |
+| `FixedWindow { capacity, period_secs, offset_secs }` | Each boundary starts a full balance. The store attributes usage to the window in which it admitted the reservation. |
+| `SlidingWindow { capacity, period_secs, precision }` | Each debit ages out individually or with its time slice. |
+| `Concurrent { capacity }` | Settlement or an expiry sweep returns every reserved slot, regardless of reported usage. |
+
+For a fixed window, supply a nonzero period in seconds. Boundaries occur
+at Unix seconds congruent to the offset modulo the period. For a daily
+reset at 06:00 UTC, set the period to 86,400 and the offset to 21,600.
+These are fixed durations. Calendar months and daylight saving changes
+require a different policy. A caller can use two full windows in quick
+succession across a boundary.
+
+An ID issued before the boundary can fund a new reservation afterward.
+The store uses the first successful reservation time. Neither settlement
+nor expiry can credit a later window. Other buckets in the reservation
+still settle normally.
+
+Concurrency limits count live reservations. To limit operations, reserve
+one slot per operation and use `Charge::Fixed`. A slot stays occupied until
+the store processes settlement or sweeps the expired lease. External work
+can continue after cancellation or expiry. Enforce provider deadlines
+separately if you need to bound work still running at the provider.
+
+### Sliding windows
+
+Use `Policy::SlidingWindow` to cap usage
+in the preceding `period_secs` seconds. The store counts the maximum from
+admission until settlement and then counts the reported usage for the
+rest of that period. Lease expiry retains the maximum for the remainder
+of the period. A late refund cannot credit a newer debit.
+
+Choose a precision for each key.
+
+- `Precision::Exact` keeps a counter per distinct admission timestamp.
+  A debit at time `t` stops counting at `t + period`, down to the
+  store clock's nanosecond resolution.
+- `Precision::Rotating { slices }` divides the period into slices of equal
+  width, rounded up to whole nanoseconds. It rounds admission time up to
+  the next slice boundary, leaving timestamps on a boundary unchanged.
+  Each debit can count for less than one extra slice. At most `slices + 1`
+  counters overlap per key. A request can be denied while the oldest
+  slice still contains expired usage.
+
+For example, with a ten-second period and five slices, a debit at 0.1
+seconds expires at 10.1 seconds with exact timestamps and at 12 seconds
+with rotating counters. Both policies limit usage by admission time.
+A provider that bills by dispatch time can see a different distribution.
+
+The store removes expired counters on access. An idle key can retain
+expired entries until bounded cleanup reaches them. A denial may scan
+several counters to find the first time enough units expire. See the
+[precision comparison](../../bench/quota.md#sliding-window-precision)
+for measured extra denials.
+
+Redis accepts rotating slices whose width is a whole number of
+milliseconds. For example, five slices over ten seconds work, but
+three slices over ten seconds don't. The Lua script retains each debit's
+original expiry through settlement and schedules idle cleanup for the
+last active slice.
+
+## Tenant plan changes
+
+Keep the same payer key when a tenant changes plans. Publish the new
+`BucketConfig` once per key. Pass the expected configuration from your
+tenant lookup on each reservation. This example uses `MemoryClient`.
+For `RedisClient`, await `client.publish(tenant.clone(), plan).await?` and
+use the same `reserve_configured` call.
+
+```rust
+use calcugator::{BucketConfig, Charge, Policy};
+use std::collections::BTreeMap;
+
+let plan = BucketConfig {
+    revision: 42,
+    policy: Policy::Allowance { capacity: 100_000 },
+    charge: Charge::Meter(0),
+};
+client.publish(tenant.clone(), plan)?;
+let reservation = client.reserve_configured(
+    BTreeMap::from([(tenant.clone(), 50)]),
+    [50],
+    BTreeMap::from([(tenant, plan)]),
+).await?;
+```
+
+Each publication takes effect independently of admission. An identical
+retry succeeds. Older revisions and conflicting definitions of the same
+revision return `Error::RevisionConflict`. Both stores retain the latest
+plan per published key after balance cleanup. Republish in-memory plans
+on startup before accepting requests. Redis keeps plans in the namespace
+across client restarts.
+
+You can change capacity, token refill rate and charge mapping. Keep the
+policy kind, window length, reset phase and sliding precision fixed,
+including on the first change from the default. The previous rate applies
+through the last whole second before publication. Existing reservations
+keep their charge mapping. If spending and holds exceed the new capacity,
+available units stay at zero until the excess clears.
+
+Include every published payer in the configuration map and omit static
+payers. The client checks all plans before debiting any payer. A missing,
+extra or different plan returns a denial with `Recovery::RefreshPlan`. Refresh the tenant
+lookup before starting a new reservation. The plain `reserve` and
+`reserve_one` methods expect static payers.
+
+For low-level calls, set `Request::configs` to the same map. An existing
+ID replays its original terms across plan changes. Changing the map on
+replay returns `Error::Conflict`. A new ID with stale terms identifies
+the payer whose plan needs a refresh. Direct settlement reports final
+bucket units.
+`Reservation` applies the configured charge mapping to dispatch usage.
+Use `RedisClient::lease_configured` to attach a configured Redis lease
+to a local reservation.
+
+## Close and retire an allowance
+
+Use a unique `Allowance` key per session. Include it in every step alongside
+the tenant and global payers. A subagent can add its own allowance to the
+same reservation. An idle session needs no lease.
+
+1. Call `close_allowance(key)` to stop new reservations and plan updates.
+   This also blocks zero-unit reservations. Available capacity reads as zero.
+   Already admitted workers retain their leases and can settle or expire.
+   To interrupt those workers, cancel them separately.
+2. Keep sweeping the store. Call `retire_allowance(&key)` to discard the
+   balance and plan. A return value of `false` means cleanup is pending.
+   Retry after a later sweep. Both stores retain receipts until the later
+   of the replay cutoff and lease deadline. The local `MemoryClient` has
+   no replay receipts and can retire after the last debit settles or expires.
+
+Both calls are idempotent. Closing a key that has never been used also
+blocks future work. Retirement requires prior closure. Other policy kinds
+return `Error::InvalidBucket`. A higher revision cannot reopen a closed key.
+
+Each retired `Allowance` key leaves a permanent marker in the store. Budget storage
+for one marker per session. A fresh memory store loses these markers.
+Restore closed keys from durable session records before accepting work
+after a restart. Redis retains markers for the lifetime of the namespace.
+
+## Session grants
+
+Use `Policy::Grant` for sessions where you can issue a unique key with a
+fixed creation deadline. A trusted scheduler must supply both values.
+Include the deadline in the key's ordering and Redis encoding. Never extend
+it, reuse an ID or accept a replacement key from a worker. After cleanup
+the store has no history to detect a newly issued grant for the same session.
+
+1. Choose `create_before_ms` once. Use Unix milliseconds for Redis and
+   `MemoryClient::new`. Manual clocks start at zero. Both stores accept
+   timestamps up to 99,999,999,999,999 ms. For Redis, you can get the store
+   time from `RedisStore::issue(nonce).await?.issued_ms`.
+2. Call `create_grant(key)` before that time. A duplicate succeeds while
+   the grant is active, even after the deadline. It preserves spending,
+   holds and the current plan. A plan update can change capacity and charge
+   while keeping the deadline fixed.
+3. Reserve each step as usual. The deadline only limits creation. Missing
+   and closed grants report zero available units and reject new work with
+   `Recovery::AllowanceClosed`. A reservation or plan update cannot create
+   a grant.
+4. Call `close_allowance(key)` when the session ends, even if creation
+   timed out. Closing before creation blocks delayed delivery. Existing
+   leases can settle or expire.
+5. Keep sweeping. Once the creation deadline has passed and all receipts
+   are gone, sweeps delete the closed grant, including its marker.
+   `MemoryClient` checks up to four grant markers per clock update and
+   keeps no replay receipts. To check a specific closed key, call
+   `retire_allowance(&key)`. It returns `false` while cleanup is pending.
+
+The [shared grant tests](../../tests/grants.rs) exercise
+both stores. Session abandonment still requires a scheduler to close the
+grant. An active grant never expires automatically.
+
+### Recovery requirements
+
+Redis stores the highest observed time in the namespace's `clock` key.
+The script advances it atomically with quota operations. A slower clock
+after a restart delays cleanup until time catches up. Preserve the clock
+and all acknowledged quota writes together, even after deleting the last
+grant. If recovery can lose writes, stop admission until you reconcile
+sessions with a durable authority.
+
+Memory stores lose all state at restart. Keep grants local to one process
+lifetime or restore session state and reject stale deliveries before
+resuming work.
+
+## Reservation lifecycle
+
+`Reservation<K, N>` tracks `N` resources for payer keys of type `K`.
+You choose the resource order and use it in every array. With
+`[sql_units, counts]`, index `0` measures SQL work and index `1` counts scans.
+
+| API | Effect |
+| --- | --- |
+| `Reservation::new` | Binds the first lease to resource limits, a dispatch margin, and a function that assigns each payer a charge. |
+| `Charge::Meter(i)` | Charges the usage at index `i`. Each payer on that meter must reserve exactly `limits[i]`. |
+| `Charge::Fixed` | Reports the full debit even when the operation dispatches no work. The bucket policy determines when capacity returns. |
+| `attach` | Adds a lease before dispatch. Each store reserves and settles independently. |
+| `dispatch` | Debits every resource together. Returns `Error::BudgetExceeded` if any limit would be exceeded or `Error::Closed` if any lease has at most the dispatch margin left. |
+| `Dispatch::finish` | Refunds the difference between the dispatch maximum and confirmed usage. An overrun in any resource returns `Error::BudgetExceeded` and retains every maximum for that dispatch. |
+
+Dropping a dispatch ticket retains the dispatch maximum. Dropping the
+reservation submits one usage report per lease. A lease dropped on its
+own reports maximum usage. Close handlers must
+never panic or block on network I/O.
+
+## Lease protocol
+
+If you use the low-level protocol directly, call `Lease::acquire` only
+once per ID. The store deduplicates debits. Replaying a successful reserve
+can still produce a second local handle to the same debit.
+
+A single worker owns each reservation ID. Only that worker may dispatch
+work. The store controls the clock.
+
+| `QuotaStore` method | Result |
+| --- | --- |
+| `reserve` | Holds all payer maxima atomically. A denial leaves no record. A replay returns the remaining lifetime or the final outcome. |
+| `settle` | Accepts usage for every original key, including zeroes. An invalid initial report leaves the lease open for correction. A conflicting replay fails. |
+| `sweep` | Processes a bounded number of due records. Expiry applies maximum usage and releases concurrency slots. |
+
+If a reply is lost, retry with the same ID and payload. A replay never
+authorizes a second dispatch. `Lease::acquire` retries one ambiguous
+reservation. `Lease::remaining()` measures time from the local start of
+the successful request. After expiry and before the replay cutoff,
+settlement returns `Outcome::Expired` even before the next sweep. At the
+cutoff, the store rejects the ID with `Error::OutsideWindow`.
+
+## Recovery hints
+
+Reservation calls return `ReserveError<K>`. Match `Denied { payer, recovery }`
+to inspect the original key and the recommended action. `Failed(Error)`
+covers failures without an attributable payer. For example, a transport
+failure can leave the outcome unknown. The methods `payer()` and `recovery()`
+return these details when available.
+
+Both stores reject extra configuration keys before checking replay receipts
+or balances. For a valid set of keys, both report one decisive payer. A closed
+allowance takes precedence over a plan mismatch, followed by an oversized request, an exhausted
+allowance, a live hold and a timed shortage. For timed shortages the payer
+with the longest delay wins. Ties follow the key's `Ord` order.
+
+Payer keys can contain tenant IDs, IP addresses or session IDs. The error's
+`Display` and `Debug` output omit them. Match `Recovery` to decide whether to wait,
+reduce the request, refresh the plan or stop issuing work. Only
+`RetryAfter` includes a delay. Check operation safety independently
+before retrying a request.
+
+## Memory store
+
+The automatic `MemoryClient` samples Unix time at startup and advances
+using monotonic elapsed time. Manual clocks start at Unix second zero.
+Both memory stores apply elapsed time when reading or updating a bucket.
+They index token buckets by time to full refill and fixed windows by reset
+time. Each whole-second clock update removes up to 64 due entries, and
+each admission attempt can remove four more. Sliding counters use a
+separate expiry index with the same cleanup budget. A cleanup backlog cannot
+delay a refill or reset. Partially spent allowances stay in memory until retirement.
+
+The high-level `MemoryClient` keeps only live holds. Each hold has a
+unique local ticket, even when several share a deadline. The client
+settles each hold once and discards it immediately. If you need replay
+receipts for a transport, use the low-level `MemoryStore`.
+
+`MemoryStore` uses a clock you advance. Call `advance` once per elapsed
+interval across the whole store to apply refill. Call `sweep_now` to
+reclaim expired holds and receipts. Keep the clock aligned with real
+time when using `Lease::remaining()`. Restarting the process clears all
+balances and receipts.
+
+## Replay window
+
+A reservation ID combines the backend's issue time in milliseconds with a
+unique 128-bit nonce. Keep both unchanged across retries. The first
+reservation must arrive within 60 seconds of issuance. Its lease starts
+when the store admits it and lasts for the requested TTL. A replay never
+extends the deadline.
+
+The store keeps the receipt until the later of the lease deadline and
+60 seconds after issuance. During that interval you can replay the
+original request or settlement, including after the first minute of a
+long lease. After the cutoff, even a larger TTL cannot reopen the ID.
+A sweep reclaims expired holds before removing idle receipts.
+
+## Redis requirements
+
+Enable `calcugator/redis` to use `RedisStore`.
+
+Share one `RedisClient` across requests to reuse a timestamp from Redis.
+Each reservation still gets a fresh random nonce. The client never
+advances the timestamp using its own clock.
+
+If the timestamp falls outside the replay window, the client rejects that
+operation and discards the stale timestamp. Only a new operation can
+request another ID.
+
+Construct the store with `RedisStore::new(RedisConfig { url, namespace })`. Implement
+`RedisKey` with a stable unique string for each payer. All clients must
+agree on key ordering, encoding and bucket limits. Amounts, capacities
+and refill rates must fit in a `u32`. Redis Lua `cjson` writes 14 significant
+digits, enough for those values and current 13-digit millisecond timestamps.
+
+Transport failures return `Unavailable`. Script and configuration errors
+return `Backend` and should not be retried automatically. A quota denial
+includes `retryAfterSeconds` only when token refill or window resets can
+cover every shortage without waiting for another operation to settle.
+
+Use `RedisClient::new_with_timing` with `SettlementTiming { attempt, total }`
+to change settlement deadlines. Both durations must be positive whole
+milliseconds. Two attempts must fit the total. The client adds the total
+and a 100 ms dispatch margin to the request timeout when setting the TTL.
+
+After stopping incoming requests, drop the reservations and await
+`client.shutdown()` before stopping Tokio. It closes admission and waits
+for outstanding acquisition, lease and settlement work. Bound the wait
+with `tokio::time::timeout` if a request might retain a lease indefinitely.
+Cancelling the wait leaves admission closed. A completed drain doesn't
+guarantee delivery. Monitor the `tracing` events `quota_settled` (debug),
+`quota_expired` and `quota_settlement_unconfirmed` (warnings).
+Expiry still applies the bucket policy if a report never arrives.
+
+Use `RedisStore::publish` to revise a plan within the namespace.
+Each operation runs one
+[Lua script](../../src/leases.lua). The store tracks the
+highest Redis time it has seen in each namespace so a clock rollback cannot reopen
+old IDs. Large forward jumps can expire leases early. Allow for clock
+error when you set the dispatch margin.
+
+The keys for buckets, configs, records, deadlines, cleanup, clock and allowance
+receipt counts (`refs`) share the
+`calcugator:{namespace}:v1:` prefix. The hash tag places them in one cluster
+slot so a global bucket can participate in every atomic reservation.
+The experimental record layout can change under this prefix. Use a fresh
+namespace if you have data from an earlier layout.
+
+The client connects directly to one writable primary. Cluster routing
+and failover are outside this experiment. Keep these keys exclusively
+owned by the script. Use sufficient memory and a no-eviction deployment.
+Losing keys or acknowledged writes invalidates the accounting guarantees.
+Script isolation does not roll back writes on a runtime error.
+
+Redis keeps expired leases in a separate queue from terminal receipts
+and idle buckets. Each sweep processes due leases first, then spends the
+remaining batch capacity on cleanup. A daily reset can queue many buckets
+at once without delaying the release of expired slots. If a sweep fills
+its batch, schedule another promptly so cleanup can catch up.
+
+After the last hold on a token bucket closes, Redis schedules cleanup at
+full refill. A new hold cancels that entry. Redis can discard a fixed
+window at its boundary even with older leases open. A partially spent
+allowance retains its balance until retirement.

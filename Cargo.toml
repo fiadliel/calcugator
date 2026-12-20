@@ -1,0 +1,30 @@
+[package]
+name = "calcugator"
+description = "Reserve, enforce and settle shared resource budgets across multiple payers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+redis = ["dep:rand", "dep:redis", "dep:serde_json", "dep:tokio", "dep:tracing"]
+
+[dependencies]
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+rand = { version = "0.10", optional = true }
+redis = { version = "1.8.3", default-features = false, features = ["tokio-comp", "script"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["sync", "time", "rt"], optional = true }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+stats_alloc = "0.1.10"
+futures = "0.3"
+tokio = { version = "1", features = ["rt", "macros", "time"] }
