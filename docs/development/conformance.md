@@ -72,6 +72,16 @@ A denial object contains `denied` and `payer`, plus `seconds` only for
 shows the mapping. A Redis client should also run the
 [wire compatibility check](../reference/redis-protocol.md#check-interoperability).
 
+## Check telemetry
+
+Scenarios with a `telemetry` object specify optional event totals for an
+instrumented runner. Start with an empty buffer large enough for the
+scenario. After the last step, sum each [event count](../reference/telemetry.md#event-fields)
+by name. For attempts count only `attempt.reserve`, `attempt.settle` and
+`attempt.sweep`. Group denials as `denied.reason.policy`. Compare totals
+without depending on delivery order. Runners without instrumentation
+can ignore this field.
+
 ## Add a scenario
 
 Give the scenario a descriptive name. Keep names and numeric values

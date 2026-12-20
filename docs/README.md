@@ -13,6 +13,7 @@ to charge a single payer and refund unused credits.
 
 - [Portable quota store contract](reference/contract.md)
 - [Clients and backend capabilities](reference/quota.md)
+- [Best-effort telemetry](reference/telemetry.md)
 - [Report live quota usage](reference/quota.md#live-quota-usage).
 - [Use the Redis protocol from another language](reference/redis-protocol.md).
 - [Bucket policies](reference/quota.md#bucket-policies) and [plan changes](reference/quota.md#tenant-plan-changes)

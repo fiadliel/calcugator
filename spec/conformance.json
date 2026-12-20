@@ -4,6 +4,10 @@
   "scenarios": [
     {
       "name": "Atomic denial, partial refund and immutable receipts",
+      "telemetry":{
+        "settlement_rejected":4, "attempt.reserve":7, "attempt.settle":6, "reserved":2, "settled":1, "refunded":1,
+        "denied.reduce_request.allowance":1, "denied.wait_for_capacity.concurrent":1
+      },
       "payers": {"credits":{"allowance":10}, "slot":{"concurrent":1}},
       "requests": {
         "a":{"nonce":1,"ttl_ms":5000,"amounts":{"credits":6,"slot":1}},
@@ -33,6 +37,10 @@
     },
     {
       "name": "Expiry wins at equality and cleanup releases slots",
+      "telemetry":{
+        "settlement_rejected":1, "attempt.reserve":6, "attempt.settle":1, "attempt.sweep":2, "reserved":1,
+        "expired":1, "cleanup":2, "denied.request_quota.allowance":1
+      },
       "payers": {"credits":{"allowance":4}, "slot":{"concurrent":1}},
       "requests": {
         "a":{"nonce":1,"ttl_ms":100,"amounts":{"credits":4,"slot":1}},
@@ -130,6 +138,10 @@
     },
     {
       "name":"Refill and fixed window rollover",
+      "telemetry":{
+        "attempt.reserve":4, "attempt.settle":2, "reserved":2, "settled":2, "refunded":3,
+        "denied.retry_after.window":1, "denied.retry_after.token":1
+      },
       "payers":{"rate":{"token":{"capacity":6,"refill_per_sec":2}},"day":{"window":{"capacity":5,"period_secs":5,"offset_secs":0}}},
       "requests":{
         "a":{"nonce":1,"ttl_ms":9000,"amounts":{"rate":6,"day":5}},
@@ -153,6 +165,10 @@
     },
     {
       "name":"Rolling counter rounds admission up",
+      "telemetry":{
+        "attempt.reserve":2, "attempt.settle":1, "attempt.sweep":1,
+        "reserved":2, "settled":1, "refunded":1, "expired":1, "cleanup":1
+      },
       "payers":{"x":{"sliding":{"capacity":5,"period_secs":4,"slices":2}}},
       "requests":{
         "a":{"nonce":1,"ttl_ms":9000,"amounts":{"x":5}},

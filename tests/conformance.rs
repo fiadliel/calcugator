@@ -1,8 +1,9 @@
 //! Run the portable contract against the public stores. See docs/development/conformance.md.
 use calcugator::{
     Availability, Bucket, BucketConfig, Charge, Error, MemoryStore, Policy, Precision, QuotaAdmin,
-    QuotaReport, QuotaReporter, QuotaStore, Recovery, ReserveError, Usage,
+    QuotaReport, QuotaReporter, QuotaStore, Recovery, ReserveError, Telemetry, Usage,
     leases::{Outcome, Request, ReservationId, Status},
+    telemetry::Event,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ struct Suite {
 #[serde(deny_unknown_fields)]
 struct Scenario {
     name: String,
+    telemetry: Option<BTreeMap<String, usize>>,
     payers: BTreeMap<String, Rule>,
     #[serde(default)]
     plans: BTreeMap<String, Plan>,
@@ -308,7 +310,12 @@ async fn race<S: QuotaStore<Key> + 'static>(
 }
 
 impl Scenario {
-    async fn run(&self, mut fixture: impl Fixture, epoch: u64) {
+    async fn run(
+        &self,
+        mut fixture: impl Fixture,
+        epoch: u64,
+        events: std::sync::mpsc::Receiver<Event>,
+    ) {
         fixture.advance(epoch).await;
         assert!(!self.steps.is_empty());
         for (i, (op, expected)) in self.steps.iter().enumerate() {
@@ -364,6 +371,24 @@ impl Scenario {
                 };
             assert_eq!(&actual, expected, "{} step {} {op:?}", self.name, i + 1);
         }
+        if let Some(expected) = &self.telemetry {
+            let mut totals = BTreeMap::new();
+            for event in events.try_iter() {
+                let key = match event.name {
+                    "attempt" if matches!(event.operation, "reserve" | "settle" | "sweep") => {
+                        assert!(event.elapsed.is_some());
+                        format!("attempt.{}", event.operation)
+                    }
+                    "attempt" => continue,
+                    "denied" => {
+                        format!("denied.{}.{}", event.reason.unwrap(), event.policy.unwrap())
+                    }
+                    other => other.to_owned(),
+                };
+                *totals.entry(key).or_insert(0) += event.count;
+            }
+            assert_eq!(&totals, expected, "{} telemetry", self.name);
+        }
     }
 }
 
@@ -378,8 +403,13 @@ fn suite() -> Suite {
 async fn memory_contract() {
     let suite = suite();
     for scenario in suite.scenarios {
+        let (telemetry, events) = Telemetry::channel(128.try_into().unwrap());
         scenario
-            .run(Arc::new(MemoryStore::default()), suite.epoch_ms)
+            .run(
+                Arc::new(MemoryStore::default().with_telemetry(telemetry)),
+                suite.epoch_ms,
+                events,
+            )
             .await;
     }
 }
@@ -440,13 +470,14 @@ mod shared {
                 namespace: &namespace,
             })
             .unwrap();
+            let (telemetry, events) = Telemetry::channel(128.try_into().unwrap());
             let fixture = Redis {
-                store: Arc::new(store),
+                store: Arc::new(store.with_telemetry(telemetry)),
                 conn: conn.clone(),
                 clock: format!("calcugator:{{{namespace}}}:v1:clock"),
                 now: 0,
             };
-            scenario.run(fixture, suite.epoch_ms).await;
+            scenario.run(fixture, suite.epoch_ms, events).await;
         }
     }
 }

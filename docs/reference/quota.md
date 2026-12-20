@@ -445,8 +445,8 @@ After stopping incoming requests, drop the reservations and await
 for outstanding acquisition, lease and settlement work. Bound the wait
 with `tokio::time::timeout` if a request might retain a lease indefinitely.
 Cancelling the wait leaves admission closed. A completed drain doesn't
-guarantee delivery. Monitor the `tracing` events `quota_settled` (debug),
-`quota_expired` and `quota_settlement_unconfirmed` (warnings).
+guarantee delivery. Enable [best-effort telemetry](telemetry.md) to
+monitor `settled`, `expired` and `settlement_unconfirmed` events.
 Expiry still applies the bucket policy if a report never arrives.
 
 Use `RedisStore::publish` to revise a plan within the namespace.

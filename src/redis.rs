@@ -26,6 +26,7 @@ pub struct RedisStore {
     connection: Mutex<Option<MultiplexedConnection>>,
     script: Script,
     prefix: String,
+    telemetry: crate::Telemetry,
 }
 
 /// Connection and key isolation settings for a Redis quota store.
@@ -55,8 +56,16 @@ impl RedisStore {
             client: Client::open(url).map_err(|_| Error::Backend)?,
             connection: Mutex::new(None),
             script: Script::new(include_str!("leases.lua")),
+            telemetry: crate::Telemetry::default(),
             prefix: format!("calcugator:{{{namespace}}}:v1"),
         })
+    }
+
+    /// Enable best-effort telemetry for this store and clients sharing it.
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: crate::Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 
     fn classify(error: &redis::RedisError) -> Error {
@@ -72,6 +81,34 @@ impl RedisStore {
     }
 
     async fn invoke<T: redis::FromRedisValue>(&self, args: [&str; 6]) -> Result<T, Error> {
+        let start = self.telemetry.start();
+        let result = self.execute(args).await;
+        if self.telemetry.enabled() {
+            // Only fixed operation labels may leave the store.
+            let op = match args[0] {
+                "reserve" => "reserve",
+                "settle" => "settle",
+                "sweep" => "sweep",
+                "time" => "time",
+                "report" | "usage" | "available" => "read",
+                _ => "admin",
+            };
+            self.telemetry.attempt(op, start);
+            if let Err(error) = &result {
+                self.telemetry.failure(
+                    op,
+                    if *error == Error::Unavailable {
+                        "unavailable"
+                    } else {
+                        "backend"
+                    },
+                );
+            }
+        }
+        result
+    }
+
+    async fn execute<T: redis::FromRedisValue>(&self, args: [&str; 6]) -> Result<T, Error> {
         let mut connection = {
             let mut slot = self.connection.lock().await;
             if let Some(conn) = slot.as_ref() {
@@ -102,6 +139,9 @@ impl RedisStore {
             call.arg(arg);
         }
         call.arg(REPLAY_WINDOW.as_millis().to_string());
+        if self.telemetry.enabled() {
+            call.arg("observe");
+        }
         match call.invoke_async::<T>(&mut connection).await {
             Ok(reply) => Ok(reply),
             Err(error) => {
@@ -274,6 +314,17 @@ impl RedisStore {
             Err(ReserveError::denied(key, recovery))
         };
         match code.as_str() {
+            "reserved" => {
+                self.telemetry.reserved();
+                Ok(Status::Open {
+                    remaining: Duration::from_millis(value),
+                })
+            }
+            "committed" => {
+                self.telemetry
+                    .settled(usize::try_from(value).unwrap_or(usize::MAX));
+                Ok(Status::Closed(Outcome::Settled))
+            }
             "open" => Ok(Status::Open {
                 remaining: Duration::from_millis(value),
             }),
@@ -298,7 +349,7 @@ impl RedisStore {
     /// # Errors
     /// Returns a transport or backend error if the sweep fails.
     pub async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
-        let (_, n, _) = self
+        let (_, n, expired) = self
             .call([
                 "sweep",
                 &limit.get().min(Capabilities::REDIS.max_sweep).to_string(),
@@ -308,7 +359,9 @@ impl RedisStore {
                 "",
             ])
             .await?;
-        usize::try_from(n).map_err(|_| Error::Backend)
+        let count = usize::try_from(n).map_err(|_| Error::Backend)?;
+        self.telemetry.cleanup(count, expired);
+        Ok(count)
     }
 }
 
@@ -432,14 +485,16 @@ impl<K: RedisKey + Send + Sync> crate::QuotaAdmin<K> for RedisStore {
 
 impl<K: RedisKey + Send + Sync> QuotaStore<K> for RedisStore {
     async fn reserve(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
-        self.apply(request, None).await
+        let result = self.apply(request, None).await;
+        self.telemetry.admission(&result);
+        result
     }
     async fn settle(
         &self,
         request: &Request<K>,
         usage: &BTreeMap<K, u64>,
     ) -> Result<Outcome, Error> {
-        match self
+        let result = self
             .apply(request, Some(usage))
             .await
             .map_err(|error| match error {
@@ -449,10 +504,13 @@ impl<K: RedisKey + Send + Sync> QuotaStore<K> for RedisStore {
                     ..
                 } => Error::RevisionConflict,
                 ReserveError::Denied { .. } => Error::Backend,
-            })? {
-            Status::Closed(result) => Ok(result),
-            Status::Open { .. } => Err(Error::Backend),
-        }
+            })
+            .and_then(|status| match status {
+                Status::Closed(result) => Ok(result),
+                Status::Open { .. } => Err(Error::Backend),
+            });
+        self.telemetry.settlement_result(result);
+        result
     }
     async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
         self.sweep(limit).await
@@ -478,11 +536,13 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let (telemetry, events) = crate::Telemetry::channel(128.try_into().unwrap());
         let store = RedisStore::new(crate::redis::RedisConfig {
             url: &std::env::var("CALCUGATOR_TEST_REDIS_URL").unwrap(),
             namespace: &format!("raw_{ns}"),
         })
-        .unwrap();
+        .unwrap()
+        .with_telemetry(telemetry);
         let issued = store.issue(1).await.unwrap().issued_ms.to_string();
         let payload = r#"[["a",4,0,2,"allowance",0,0],["b",2,0,1,"allowance",0,0],["c",1,0,0,"allowance",0,0]]"#;
         // Submit wire arguments directly so Rust's usage checks cannot mask a Lua bug.
@@ -492,7 +552,7 @@ mod tests {
                 .await
                 .unwrap()
         };
-        assert_eq!(call("reserve", "").await.0, "open");
+        assert_eq!(call("reserve", "").await.0, "reserved");
         // The same payer cannot change capacity while a lease is live.
         let changed = r#"[["a",5,0,2,"allowance",0,0]]"#;
         assert!(matches!(
@@ -514,7 +574,10 @@ mod tests {
             assert_eq!(call("available", "").await.1, 2);
             assert_eq!(call("reserve", "").await.0, "open");
         }
-        assert_eq!(call("settle", "[1,1,0]").await.0, "settled");
+        assert!(events.try_iter().any(|e| e.name == "backend_failure"
+            && e.operation == "read"
+            && e.reason == Some("backend")));
+        assert_eq!(call("settle", "[1,1,0]").await.0, "committed");
         assert_eq!(call("available", "").await.1, 3);
     }
 }

@@ -127,7 +127,7 @@ pub trait QuotaStore<K>: Send + Sync {
 
 /// Immutable settlement payload. Retry by sending this same report again.
 pub struct Report<K, S> {
-    store: Arc<S>,
+    pub(crate) store: Arc<S>,
     request: Request<K>,
     usage: BTreeMap<K, u64>,
 }
@@ -291,23 +291,36 @@ struct State<K: Bucket> {
 
 /// Deterministic reference backend. Time only moves via [`Self::advance`].
 /// Sweep also evicts stale receipts. All operations complete on first poll.
-pub struct MemoryStore<K: Bucket>(Mutex<State<K>>);
+pub struct MemoryStore<K: Bucket> {
+    state: Mutex<State<K>>,
+    telemetry: crate::Telemetry,
+}
 
 impl<K: Bucket> Default for MemoryStore<K> {
     fn default() -> Self {
-        Self(Mutex::new(State {
-            now: Duration::ZERO,
-            buckets: Buckets::new(),
-            records: BTreeMap::new(),
-            references: BTreeMap::new(),
-            deadlines: BTreeSet::new(),
-        }))
+        Self {
+            telemetry: crate::Telemetry::default(),
+            state: Mutex::new(State {
+                now: Duration::ZERO,
+                buckets: Buckets::new(),
+                records: BTreeMap::new(),
+                references: BTreeMap::new(),
+                deadlines: BTreeSet::new(),
+            }),
+        }
     }
 }
 
 impl<K: Bucket> MemoryStore<K> {
+    /// Enable best-effort observations before sharing this store.
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: crate::Telemetry) -> Self {
+        self.telemetry = telemetry;
+        self
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, State<K>>, Error> {
-        self.0.lock().map_err(|_| Error::Unavailable)
+        self.state.lock().map_err(|_| Error::Unavailable)
     }
 
     /// Activate a grant on the manual clock.
@@ -423,6 +436,30 @@ impl<K: Bucket> Record<K> {
 )]
 impl<K: Bucket + Send + Sync> QuotaStore<K> for MemoryStore<K> {
     async fn reserve(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
+        let start = self.telemetry.start();
+        let result = self.reserve_now(request);
+        self.telemetry.attempt("reserve", start);
+        self.telemetry.admission(&result);
+        if let Err(ReserveError::Failed(error)) = &result {
+            self.telemetry.memory_failure("reserve", *error);
+        }
+        result
+    }
+
+    async fn settle(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> Result<Outcome, Error> {
+        self.settle_now(request, usage)
+    }
+    async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
+        self.sweep_now(limit)
+    }
+}
+
+impl<K: Bucket> MemoryStore<K> {
+    fn reserve_now(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
         let mut state = self.lock()?;
         request.validate()?;
         if let Some(record) = state.records.get(&request.id) {
@@ -453,24 +490,12 @@ impl<K: Bucket + Send + Sync> QuotaStore<K> for MemoryStore<K> {
                 phase: Phase::Open(hold),
             },
         );
+        self.telemetry.reserved();
         Ok(Status::Open {
             remaining: deadline.saturating_sub(state.now),
         })
     }
 
-    async fn settle(
-        &self,
-        request: &Request<K>,
-        usage: &BTreeMap<K, u64>,
-    ) -> Result<Outcome, Error> {
-        self.settle_now(request, usage)
-    }
-    async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
-        self.sweep_now(limit)
-    }
-}
-
-impl<K: Bucket> MemoryStore<K> {
     /// Commit the same report synchronously from a local cleanup handler.
     ///
     /// # Errors
@@ -480,6 +505,17 @@ impl<K: Bucket> MemoryStore<K> {
         request: &Request<K>,
         usage: &BTreeMap<K, u64>,
     ) -> Result<Outcome, Error> {
+        let start = self.telemetry.start();
+        let result = self.commit(request, usage);
+        self.telemetry.attempt("settle", start);
+        self.telemetry.settlement_result(result);
+        if let Err(error) = result {
+            self.telemetry.memory_failure("settle", error);
+        }
+        result
+    }
+
+    fn commit(&self, request: &Request<K>, usage: &BTreeMap<K, u64>) -> Result<Outcome, Error> {
         let mut state = self.lock()?;
         let now = state.now;
         validate_ttl(request.ttl)?;
@@ -509,13 +545,15 @@ impl<K: Bucket> MemoryStore<K> {
         let Phase::Open(hold) = &mut record.phase else {
             return Err(Error::Unavailable);
         };
-        hold.try_settle(|key, _| usage[key])
+        let refunds = hold
+            .try_settle(|key, _| usage[key])
             .ok_or(Error::Unavailable)?;
         record.phase = Phase::Settled(usage.clone());
         let deadline = record.deadline;
         let cutoff = record.cutoff();
         state.deadlines.remove(&(deadline, request.id));
         state.deadlines.insert((cutoff, request.id));
+        self.telemetry.settled(refunds);
         Ok(Outcome::Settled)
     }
 
@@ -524,7 +562,18 @@ impl<K: Bucket> MemoryStore<K> {
     /// # Errors
     /// Reports an unavailable store.
     pub fn sweep_now(&self, limit: NonZeroUsize) -> Result<usize, Error> {
+        let start = self.telemetry.start();
+        let result = self.cleanup(limit);
+        self.telemetry.attempt("sweep", start);
+        if let Err(error) = result {
+            self.telemetry.memory_failure("sweep", error);
+        }
+        result
+    }
+
+    fn cleanup(&self, limit: NonZeroUsize) -> Result<usize, Error> {
         let mut state = self.lock()?;
+        let mut expired = 0;
         let mut count = 0;
         while count < limit.get() {
             let Some(&(deadline, id)) = state.deadlines.first() else {
@@ -538,6 +587,7 @@ impl<K: Bucket> MemoryStore<K> {
                 hold.release(std::iter::repeat(0))
                     .ok_or(Error::Unavailable)?;
                 record.phase = Phase::Expired;
+                expired += 1;
             }
             let cutoff = record.cutoff();
             state.deadlines.pop_first();
@@ -577,6 +627,7 @@ impl<K: Bucket> MemoryStore<K> {
                     state.references.contains_key(key)
                 });
         }
+        self.telemetry.cleanup(count, expired);
         Ok(count)
     }
 }

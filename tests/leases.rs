@@ -667,3 +667,37 @@ fn denial_identifies_the_decisive_payer_without_formatting_it() {
         assert!(!format!("{error} {error:?}").contains("private-"));
     }
 }
+
+#[tokio::test]
+async fn telemetry_backpressure_and_disconnection_do_not_change_accounting() {
+    let (telemetry, events) = calcugator::Telemetry::channel(ONE);
+    let client =
+        calcugator::MemoryClient::manual(|_| Charge::Meter(0)).with_telemetry(telemetry.clone());
+    let hold = client.reserve_one(Global, [4]).await.unwrap();
+    hold.dispatch([4]).unwrap().finish([1]).unwrap();
+    drop(hold);
+    assert_eq!(client.available(&Global), 3);
+    assert!(telemetry.dropped() > 0);
+    let dropped = telemetry.dropped();
+    drop(events);
+    let hold = client.reserve_one(Global, [3]).await.unwrap();
+    drop(hold);
+    assert_eq!(client.available(&Global), 3);
+    assert!(telemetry.dropped() > dropped);
+}
+
+#[tokio::test]
+async fn local_expiry_and_denial_omit_identifiers() {
+    let (telemetry, events) = calcugator::Telemetry::channel(32.try_into().unwrap());
+    let client = calcugator::MemoryClient::manual(|_| Charge::Meter(0)).with_telemetry(telemetry);
+    let hold = client.reserve_one(Tenant(173), [1]).await.unwrap();
+    assert!(client.reserve_one(Tenant(173), [1]).await.is_err());
+    client.advance(Duration::from_secs(60)).unwrap();
+    drop(hold);
+    let observed: Vec<_> = events.try_iter().collect();
+    assert_eq!(observed.iter().filter(|e| e.name == "expired").count(), 1);
+    let denial = observed.iter().find(|e| e.name == "denied").unwrap();
+    assert_eq!(denial.policy, Some("token"));
+    assert_eq!(denial.reason, Some("wait_for_capacity"));
+    assert!(!format!("{denial:?}").contains("Tenant"));
+}

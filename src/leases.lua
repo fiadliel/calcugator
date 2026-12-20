@@ -1,6 +1,8 @@
 -- All keys share one hash tag. Only this script owns their contents.
 local buckets, records, deadlines, clock, cleanup, configs, refs = unpack(KEYS)
 local op, id, issued, ttl, payload, report, window = unpack(ARGV)
+-- Only instrumented callers request commit markers. Receipts never depend on this flag.
+local observe = ARGV[8] == 'observe'
 local t = redis.call('TIME')
 local now = math.max(t[1]*1000 + math.floor(t[2]/1000), tonumber(redis.call('GET',clock) or 0))
 redis.call('SET',clock,string.format('%.0f',now))
@@ -203,6 +205,7 @@ local function close(r, usage)
     if usage and #usage ~= #payers then return false end
     local changes = {}
     local tracks = false
+    local refunds = 0
     for i,p in ipairs(payers) do
         if allowance(p) then tracks = true end
         if usage then
@@ -221,11 +224,15 @@ local function close(r, usage)
                 b.held = b.held - p[4]
                 if b.kind ~= 'concurrent' then b.spent = b.spent + (usage and usage[i] or p[4]) end
             end
+            if observe and usage and usage[i] < p[4] and b.kind ~= 'concurrent'
+                and (b.kind ~= 'sliding' or expiry(p,r.admitted) > now) then
+                refunds = refunds + 1
+            end
             changes[p[1]] = b
         end
     end
     save(changes)
-    return payers,tracks
+    return payers,tracks,refunds
 end
 -- Plain receipts can be deleted without fetching and decoding the record.
 local function schedule(key,r,tracks)
@@ -250,12 +257,14 @@ if op == 'sweep' then
     -- Reclaim live capacity first. A synchronized reset or a backlog of
     -- terminal receipts must not put idle cleanup ahead of expired leases.
     local limit = tonumber(id)
+    local expired = 0
     local due = redis.call('ZRANGEBYSCORE',deadlines,'-inf',now,'LIMIT',0,limit)
     for _,key in ipairs(due) do
         local raw = redis.call('HGET',records,key)
         if raw then
             local r = cjson.decode(raw)
             local payers,tracks = close(r,nil)
+            if observe then expired = expired + 1 end
             if now >= r.cutoff then
                 forget(key,payers)
             else
@@ -267,7 +276,7 @@ if op == 'sweep' then
         -- Missing records must not block later expirations.
         redis.call('ZREM',deadlines,key)
     end
-    if #due == limit then return {'swept',#due,0} end
+    if #due == limit then return {'swept',#due,expired} end
     local idle = redis.call('ZRANGEBYSCORE',cleanup,'-inf',now,'LIMIT',0,limit-#due)
     for _,key in ipairs(idle) do
         if string.sub(key,1,2) == 'b:' then
@@ -283,7 +292,7 @@ if op == 'sweep' then
         end
         redis.call('ZREM',cleanup,key)
     end
-    return {'swept',#due+#idle,0}
+    return {'swept',#due+#idle,expired}
 end
 if op == 'report' then
     local rows = {}
@@ -329,13 +338,14 @@ if raw then
     if op == 'reserve' then return {'open',r.deadline-now,0} end
     local ok, usage = pcall(cjson.decode,report)
     if not ok or type(usage) ~= 'table' then return {'invalid',0,0} end
-    local valid,tracks = close(r,usage)
+    local valid,tracks,refunds = close(r,usage)
     if not valid then return {'invalid',0,0} end
     r.phase = 'settled'
     r.report = report
     redis.call('HSET',records,id,cjson.encode(r))
     redis.call('ZREM',deadlines,id)
     schedule(id,r,tracks)
+    if observe then return {'committed',refunds,0} end
     return {'settled',0,0}
 end
 -- Only an existing record extends the first-use window. Never trust a
@@ -393,4 +403,4 @@ for _,p in ipairs(payers) do
 end
 redis.call('HSET',records,id,encoded)
 redis.call('ZADD',deadlines,deadline,id)
-return {'open',deadline-now,0}
+return {observe and 'reserved' or 'open',deadline-now,0}

@@ -61,6 +61,22 @@ return `incompatible` for invalid transitions, `revision` for conflicting
 plans or `closed` for a blocked grant or allowance. See
 [plan changes](quota.md#tenant-plan-changes) and [grant rules](quota.md#session-grants).
 
+## Optional telemetry replies
+
+To distinguish commits from replays, append the literal string `observe`
+as argument 8. Keep the first seven arguments unchanged. The flag affects
+only the reply. It doesn't enter the receipt or change replay identity.
+
+| Operation | First successful change with `observe` |
+| --- | --- |
+| `reserve` | `["reserved", remaining_ms, 0]` |
+| `settle` | `["committed", refunded_payers, 0]` |
+| `sweep` | `["swept", records_processed, expired_leases]` |
+
+Replays return the original protocol's `open`, `settled` or `expired`
+codes. A client seeing `open` after losing a reply observes a successful
+attempt but cannot claim a new debit. See [event fields](telemetry.md#event-fields).
+
 ## Multi-payer report
 
 Send a nonempty array of unique default rows with zero debits. Validate

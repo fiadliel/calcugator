@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -12,6 +13,7 @@ import pytest
 from redis import Redis
 
 from quota import ROOT, Plan, Request, Store
+from telemetry import OpenTelemetryMetrics, Telemetry
 
 SUITE = json.loads((ROOT / "spec/conformance.json").read_text(encoding="utf-8"))
 VECTOR = json.loads((ROOT / "spec/redis-reservation.json").read_text(encoding="utf-8"))
@@ -42,7 +44,8 @@ def race(store: Store, first: Request, second: Request) -> list:
 def test_scenario(client: Redis, case: dict[str, Any]) -> None:
     assert SUITE["contract"] == "1.0"
     namespace = f"python_{secrets.token_hex(16)}"
-    store = Store(client, namespace, case["payers"])
+    telemetry = Telemetry(128)
+    store = Store(client, namespace, case["payers"], telemetry=telemetry)
     plans = {name: Plan(**plan) for name, plan in case.get("plans", {}).items()}
     epoch = SUITE["epoch_ms"]
     requests = {
@@ -94,6 +97,20 @@ def test_scenario(client: Redis, case: dict[str, Any]) -> None:
                 pytest.fail(f"Unknown operation {op}")
         assert actual == expected, f"step {step}: {operation}"
 
+    if "telemetry" in case:
+        counts: Counter[str] = Counter()
+        for event in telemetry.drain():
+            label = event.name
+            if label == "attempt":
+                if event.operation not in {"reserve", "settle", "sweep"}:
+                    continue
+                assert event.elapsed_ns is not None
+                label = f"attempt.{event.operation}"
+            elif label == "denied":
+                label = f"denied.{event.reason}.{event.policy}"
+            counts[label] += event.count
+        assert dict(counts) == case["telemetry"]
+
 
 def test_wire_vector(client: Redis) -> None:
     namespace = f"wire_{secrets.token_hex(16)}"
@@ -136,4 +153,48 @@ def test_local_validation(client: Redis) -> None:
     assert (
         request.payload
         == '[["é",5,0,2,"allowance",0,0,"18446744073709551615","fixed"]]'
+    )
+
+
+def test_slow_consumer_and_failed_export(client: Redis) -> None:
+    from unittest.mock import Mock
+
+    telemetry = Telemetry(1)
+    name = "private-tenant"
+    store = Store(
+        client,
+        f"pressure_{secrets.token_hex(16)}",
+        {name: {"allowance": 5}},
+        telemetry=telemetry,
+    )
+    request = store.request({name: 5}, 30000)
+    assert "open_ms" in store.reserve(request)
+    assert telemetry.dropped > 0
+    event = next(telemetry.drain())
+    assert name not in repr(event)
+    meter = Mock()
+    metrics = OpenTelemetryMetrics(meter)
+    metrics.record(event)
+    meter.create_histogram.return_value.record.assert_called_once()
+    meter.create_counter.return_value.add.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeError, match="offline"):
+        metrics.record(event)
+    assert store.settle(request, {name: 1}) == "settled"
+    assert store.usage(name) == {"capacity": 5, "spent": 1, "held": 0, "free": 4}
+
+
+def test_backend_failure_preserves_exception(client: Redis) -> None:
+    from unittest.mock import Mock
+
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    telemetry = Telemetry(8)
+    store = Store(client, f"error_{secrets.token_hex(16)}", {}, telemetry=telemetry)
+    store.script = Mock(side_effect=RedisConnectionError("private details"))
+    with pytest.raises(RedisConnectionError, match="private details"):
+        store.time()
+    events = list(telemetry.drain())
+    assert "private details" not in repr(events)
+    assert any(
+        e.name == "backend_failure" and e.reason == "unavailable" for e in events
     )

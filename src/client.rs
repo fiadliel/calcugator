@@ -57,6 +57,7 @@ pub(crate) const MARGIN: Duration = Duration::from_millis(100);
 type Ticket = (Duration, u64);
 
 struct Local<K: Bucket> {
+    telemetry: crate::Telemetry,
     buckets: Arc<Buckets<K>>,
     holds: BTreeMap<Ticket, MemoryHold<K>>,
     next: u64,
@@ -79,6 +80,7 @@ impl<K: Bucket> Local<K> {
     }
 
     fn sweep(&mut self, limit: usize) {
+        let mut expired = 0;
         for _ in 0..limit {
             if self
                 .holds
@@ -89,6 +91,10 @@ impl<K: Bucket> Local<K> {
             }
             // MemoryHold drop releases capacity without refunding usage.
             self.holds.pop_first();
+            expired += 1;
+        }
+        if expired > 0 {
+            self.telemetry.cleanup(expired, expired);
         }
     }
 
@@ -109,12 +115,22 @@ impl<K: Bucket> Local<K> {
     }
 
     fn close(&mut self, ticket: Ticket, usage: &BTreeMap<K, u64>) {
-        if self.refresh().is_ok()
-            && let Some(mut hold) = self.holds.remove(&ticket)
-            && self.now < ticket.0
-        {
-            let _ = hold.try_settle(|key, maximum| usage.get(key).copied().unwrap_or(maximum));
+        let start = self.telemetry.start();
+        if self.refresh().is_err() {
+            self.telemetry.failure("settle", "unavailable");
+        } else if let Some(mut hold) = self.holds.remove(&ticket) {
+            if self.now >= ticket.0 {
+                drop(hold);
+                self.telemetry.expired("settle", 1);
+            } else if let Some(refunds) =
+                hold.try_settle(|key, maximum| usage.get(key).copied().unwrap_or(maximum))
+            {
+                self.telemetry.settled(refunds);
+            } else {
+                self.telemetry.failure("settle", "unavailable");
+            }
         }
+        self.telemetry.attempt("settle", start);
     }
 }
 
@@ -152,6 +168,7 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         });
         Self {
             local: Arc::new(Mutex::new(Local {
+                telemetry: crate::Telemetry::default(),
                 buckets: Buckets::starting_at(now),
                 holds: BTreeMap::new(),
                 next: 0,
@@ -161,6 +178,16 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
             charge,
             ttl: Duration::from_secs(60),
         }
+    }
+
+    /// Enable best-effort observations for this client and its outstanding leases.
+    #[must_use]
+    pub fn with_telemetry(self, telemetry: crate::Telemetry) -> Self {
+        self.local
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .telemetry = telemetry;
+        self
     }
 
     /// Set the lifetime of future leases on either clock.
@@ -303,13 +330,20 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         if let Some(key) = crate::leases::extra_config(&amounts, &configs) {
             return Err(ReserveError::denied(key, crate::Recovery::RefreshPlan));
         }
-        let deadline = Instant::now()
-            .checked_add(self.ttl)
-            .ok_or(Error::Internal)?;
+        let started = Instant::now();
+        let deadline = started.checked_add(self.ttl).ok_or(Error::Internal)?;
         let local = self.local.clone();
         let debits = amounts.clone();
         let mut state = local.lock().map_err(|_| Error::Internal)?;
-        let ticket = state.open(debits, &configs, self.ttl)?;
+        let start = state.telemetry.enabled().then_some(started);
+        let result = state.open(debits, &configs, self.ttl);
+        state.telemetry.attempt("reserve", start);
+        state.telemetry.admission(&result);
+        if let Err(ReserveError::Failed(error)) = &result {
+            state.telemetry.memory_failure("reserve", *error);
+        }
+        let ticket = result?;
+        state.telemetry.reserved();
         let deadline = if state.start.is_none() {
             let clock = local.clone();
             Deadline::Manual(Box::new(move || {

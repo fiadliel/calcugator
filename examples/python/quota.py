@@ -6,9 +6,12 @@ import secrets
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter_ns
 from typing import Any, TypedDict
 
-from redis import Redis
+from redis import Redis, exceptions
+
+from telemetry import Event, Telemetry
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = (ROOT / "src/leases.lua").read_text(encoding="utf-8")
@@ -137,11 +140,19 @@ def payer_report(row: list[Any]) -> dict[str, int | str]:
 
 
 class Store:
-    def __init__(self, client: Redis, namespace: str, payers: Mapping[str, Rule]):
+    def __init__(
+        self,
+        client: Redis,
+        namespace: str,
+        payers: Mapping[str, Rule],
+        *,
+        telemetry: Telemetry | None = None,
+    ):
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", namespace):
             raise ValueError("Invalid namespace")
         self.keys = [f"calcugator:{{{namespace}}}:v1:{suffix}" for suffix in SUFFIXES]
         self.script = client.register_script(SCRIPT)
+        self.telemetry = telemetry
         self.defaults = {name: row(name, rule, 0) for name, rule in payers.items()}
 
     def _call(
@@ -154,6 +165,34 @@ class Store:
         report: str = "",
     ) -> list[Any]:
         args = [op, identity, issued, ttl, payload, report, "60000"]
+        if self.telemetry is None:
+            return self._execute(args)
+        args.append("observe")
+        operation = (
+            op
+            if op in ("reserve", "settle", "sweep", "time")
+            else ("read" if op in ("usage", "available", "report") else "admin")
+        )
+        start = perf_counter_ns()
+        try:
+            return self._execute(args)
+        except (exceptions.RedisError, RuntimeError) as error:
+            reason = (
+                "unavailable"
+                if isinstance(
+                    error, (exceptions.ConnectionError, exceptions.TimeoutError)
+                )
+                else "backend"
+            )
+            self.telemetry._emit(Event("backend_failure", operation, reason=reason))
+            raise
+        finally:
+            self.telemetry._emit(
+                Event("attempt", operation, elapsed_ns=perf_counter_ns() - start)
+            )
+
+    def _execute(self, args: list[str]) -> list[Any]:
+        op = args[0]
         reply = self.script(keys=self.keys, args=args)
         if (
             not isinstance(reply, list)
@@ -214,12 +253,28 @@ class Store:
         result = self._apply(request, "settle", report)
         if not isinstance(result, str):
             raise TypeError("Unexpected settlement reply")
+        if self.telemetry is not None and result in (
+            "expired",
+            "invalid_usage",
+            "conflict",
+            "outside_window",
+            "unknown",
+        ):
+            self.telemetry._emit(Event("settlement_rejected", "settle", reason=result))
         return result
 
     def _apply(self, request: Request, op: str, report: str) -> Result:
         if type(request.ttl_ms) is not int or not 1 <= request.ttl_ms <= MAX_UNITS:
             return "invalid_duration"
         code, value, index = self._call(op, *request.arguments(), report)
+        if code == "reserved" and self.telemetry is not None:
+            self.telemetry._emit(Event("reserved", "reserve"))
+            code = "open"
+        elif code == "committed" and self.telemetry is not None:
+            self.telemetry._emit(Event("settled", "settle"))
+            if value:
+                self.telemetry._emit(Event("refunded", "settle", count=value))
+            code = "settled"
         if code == "open":
             return {"open_ms": value}
         if code in ("settled", "expired", "conflict", "unknown"):
@@ -239,6 +294,11 @@ class Store:
             "denied": denials[code],
             "payer": request.maxima[index - 1][0],
         }
+        if self.telemetry is not None:
+            policy = self.defaults[request.maxima[index - 1][0]][4]
+            self.telemetry._emit(
+                Event("denied", "reserve", reason=denials[code], policy=str(policy))
+            )
         if code == "quota" and value:
             result["seconds"] = value
         return result
@@ -307,7 +367,11 @@ class Store:
         }[code]
 
     def sweep(self, limit: int) -> int:
-        code, count, _ = self._call("sweep", str(unsigned(limit, 256, 1)))
+        code, count, expired = self._call("sweep", str(unsigned(limit, 256, 1)))
         if code != "swept" or not 0 <= count <= limit:
             raise RuntimeError("Unexpected sweep reply")
+        if self.telemetry is not None:
+            if expired:
+                self.telemetry._emit(Event("expired", "sweep", count=expired))
+            self.telemetry._emit(Event("cleanup", "sweep", count=count))
         return count

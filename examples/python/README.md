@@ -45,7 +45,7 @@ In the same terminal, run the formatting, lint, type and behavioral checks.
 mise run check
 ```
 
-Expect 11 passing tests. The [Python runner](test_contract.py) uses the
+Expect 13 passing tests. The [Python runner](test_contract.py) uses the
 same [scenarios](../../spec/conformance.json) and
 [wire vector](../../spec/redis-reservation.json) as Rust. It advances the
 clock only in fresh test namespaces.
@@ -63,6 +63,12 @@ Expect `replay_across_languages` to pass. Rust opens the first reservation
 and Python settles it. Python opens the second and Rust settles it.
 After both calls, the tenant has four credits left and the provider slot
 is free.
+
+## Collect telemetry
+
+Use the [bounded event buffer](telemetry.py) to measure latency, denials,
+settlements and cleanup. See [Python telemetry](../../docs/reference/telemetry.md#enable-python-telemetry)
+for the optional OpenTelemetry adapter.
 
 ## Integration limits
 

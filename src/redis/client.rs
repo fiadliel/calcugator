@@ -272,21 +272,8 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
                     total: timing.total.saturating_sub(queued.elapsed()),
                     ..timing
                 };
-                match settle_with_retry(timing, || report.send()).await {
-                    Some(Outcome::Settled) => {
-                        tracing::debug!(
-                            event = "quota_settled",
-                            "Redis quota settlement confirmed"
-                        );
-                    }
-                    Some(Outcome::Expired) => tracing::warn!(
-                        event = "quota_expired",
-                        "Redis quota lease expired before settlement"
-                    ),
-                    None => tracing::warn!(
-                        event = "quota_settlement_unconfirmed",
-                        "Redis quota settlement unconfirmed. Expiry applies the bucket policy."
-                    ),
+                if settle_with_retry(timing, || report.send()).await.is_none() {
+                    report.store.telemetry.unconfirmed();
                 }
             });
         })

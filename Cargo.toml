@@ -8,7 +8,8 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
-redis = ["dep:rand", "dep:redis", "dep:serde_json", "dep:tokio", "dep:tracing"]
+redis = ["dep:rand", "dep:redis", "dep:serde_json", "dep:tokio"]
+tracing = ["dep:tracing"]
 
 [dependencies]
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }

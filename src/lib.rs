@@ -13,11 +13,13 @@
 //!
 //! Read a payer's live [`Usage`] with [`MemoryClient::usage`] or `RedisClient::usage`.
 //! Use [`QuotaReporter::report`] to read multiple balances at one store time.
+//! Attach [`Telemetry`] for bounded, best-effort observations.
 //! Use [`QuotaAdmin`] to publish plans and manage session grants. For direct
 //! control over replay and settlement, see the [`leases`] protocol.
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/how-to/reserve.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/reference/quota.md"))]
+#![cfg_attr(doctest, doc = include_str!("../docs/reference/telemetry.md"))]
 
 mod client;
 mod report;
@@ -26,7 +28,9 @@ pub use client::{MemoryClient, QuotaClient};
 pub use report::{Availability, PayerReport, QuotaReport, QuotaReporter};
 pub use sliding::Precision;
 pub mod leases;
+pub mod telemetry;
 pub use leases::reservation::{Charge, Dispatch, Reservation};
+pub use telemetry::Telemetry;
 #[cfg(feature = "redis")]
 pub mod redis;
 
@@ -872,7 +876,7 @@ impl<K: Bucket> MemoryHold<K> {
 }
 
 impl<K: Bucket> MemoryHold<K> {
-    fn try_settle(&mut self, usage: impl Fn(&K, u64) -> u64) -> Option<()> {
+    fn try_settle(&mut self, usage: impl Fn(&K, u64) -> u64) -> Option<usize> {
         // Evaluate application code outside the lock. A panic or invalid usage
         // leaves the original reservation intact for conservative Drop.
         let refunds: Vec<_> = self
@@ -883,9 +887,10 @@ impl<K: Bucket> MemoryHold<K> {
         self.release(refunds.into_iter())
     }
 
-    fn release(&mut self, refunds: impl Iterator<Item = u64>) -> Option<()> {
+    fn release(&mut self, refunds: impl Iterator<Item = u64>) -> Option<usize> {
         let mut ledger = self.store.0.lock().ok()?;
         let now = ledger.now.as_secs();
+        let mut refunded = 0;
         let mut credits = Vec::new();
         let mut updates = Vec::with_capacity(self.amounts.len());
         for (&(ref key, amount, policy), refund) in self.amounts.iter().zip(refunds) {
@@ -894,6 +899,7 @@ impl<K: Bucket> MemoryHold<K> {
                     if !ledger.windows.can_release(key, at, amount) {
                         return None;
                     }
+                    refunded += usize::from(refund > 0);
                     credits.push((key, at, amount, refund));
                 }
                 continue;
@@ -904,6 +910,7 @@ impl<K: Bucket> MemoryHold<K> {
             let refund = if matches!(policy, Policy::Concurrent { .. }) {
                 amount
             } else {
+                refunded += usize::from(refund > 0);
                 refund
             };
             let policy = ledger.policy(key, policy);
@@ -935,7 +942,7 @@ impl<K: Bucket> MemoryHold<K> {
         }
         drop(ledger);
         self.amounts.clear();
-        Some(())
+        Some(refunded)
     }
 }
 
