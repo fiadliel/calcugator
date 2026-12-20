@@ -34,6 +34,7 @@ cargo doc --locked --all-features --no-deps
 - [Test Redis failure recovery](development/failures.md)
 - [Compare the stores and check the TLA+ models](development/quota.md)
 - [Measure accounting costs](../bench/quota.md)
+- [Measure admission while reading live quota](../bench/mixed-load.md)
 - [Write documentation](development/documentation.md)
 - [Test documentation changes](development/test-documentation.md)
 - [Trace the source history](../ORIGIN.md)

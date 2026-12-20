@@ -3,6 +3,8 @@
 Use the [quota probe](../tests/quota_bench.rs) to
 measure accounting, live reports, telemetry, contention, and Redis admission.
 The probe excludes operation execution and provider work.
+For admission latency during live reporting, connection reuse and pending
+settlements, see [Measure admission while reading live quota](mixed-load.md).
 
 ## Run the probe
 
