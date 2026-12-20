@@ -71,3 +71,21 @@ and call `finish` only with confirmed usage. If the call times out, drop
 the ticket to retain its maximum. See the
 [reservation lifecycle](../reference/quota.md#reservation-lifecycle) for
 the difference between dropping a ticket and losing a lease.
+
+## Reduce contention between independent tenants
+
+One `MemoryClient` serializes reservations and settlement even when the
+payers differ. If every budget belongs to one tenant, you can spread the
+load across a fixed set of long-lived clients. For example, route tenant
+`id` to `clients[id % clients.len()]` for every reservation, plan update,
+grant and report. Include the tenant ID in each payer key so tenants that
+share a client still have separate balances.
+
+Keep the routing stable while balances or leases exist. Changing the
+client count can move a tenant to a fresh budget. Never route by worker
+or request ID.
+
+The example above needs one client because every tenant draws on the
+same `Provider` slot. Splitting it across clients would multiply capacity.
+Keep all payers that need one atomic reservation or snapshot together.
+See the [contention measurements](../../bench/quota.md#contention).

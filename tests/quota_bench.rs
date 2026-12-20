@@ -1,5 +1,5 @@
 //! Opt-in release probes. See bench/quota.md for workload and interpretation.
-use calcugator::{Bucket, Charge, MemoryClient, Policy, Reservation};
+use calcugator::{Bucket, Charge, MemoryClient, Policy, QuotaReporter, Reservation, Telemetry};
 use futures::executor::block_on;
 use std::{
     collections::BTreeMap,
@@ -39,11 +39,74 @@ fn dispatch(hold: &Reservation<Payer, 1>) {
 fn measure(label: &str, count: u128, mut round: impl FnMut() -> Duration) {
     black_box(round());
     let mut samples = [(); 9].map(|()| round().as_nanos() / count);
+    print_samples(label, &mut samples);
+}
+
+fn print_samples(label: &str, samples: &mut [u128]) {
     samples.sort_unstable();
     println!(
         "{label}: {} ns/op ({}–{})",
         samples[4], samples[0], samples[8]
     );
+}
+
+#[test]
+#[ignore = "release timing probe"]
+fn memory_reporting() {
+    let client = client();
+    let _hold = reserve(&client, 32);
+    for n in [1, 4, 32] {
+        let keys: Vec<_> = (0..n).map(Payer).collect();
+        for batch in [false, true] {
+            let mode = if batch { "report" } else { "serial usage" };
+            measure(&format!("Memory {mode}, {n} payers"), 5000, || {
+                let start = Instant::now();
+                for _ in 0..5000 {
+                    if batch {
+                        black_box(block_on(client.report(&keys)).unwrap());
+                    } else {
+                        for key in &keys {
+                            black_box(client.usage(key).unwrap());
+                        }
+                    }
+                }
+                start.elapsed()
+            });
+        }
+    }
+}
+
+#[test]
+#[ignore = "release timing probe"]
+fn memory_telemetry() {
+    let (queue, events) = Telemetry::channel(16_384.try_into().unwrap());
+    let (full, _undrained) = Telemetry::channel(std::num::NonZeroUsize::MIN);
+    let clients = [
+        client(),
+        client().with_telemetry(queue.clone()),
+        client().with_telemetry(full.clone()),
+    ];
+    let mut samples = [[0; 9]; 3];
+    for round in 0..10 {
+        let before = full.dropped();
+        for offset in 0..3 {
+            let index = (round + offset) % 3;
+            let client = &clients[index];
+            let start = Instant::now();
+            for _ in 0..2000 {
+                dispatch(&reserve(client, 4));
+            }
+            if round > 0 {
+                samples[index][round - 1] = start.elapsed().as_nanos() / 2000;
+            }
+        }
+        assert_eq!(queue.dropped(), 0);
+        assert!(events.try_iter().count() > 0);
+        assert!(full.dropped() > before);
+    }
+    for (mode, mut times) in ["off", "enqueue", "full"].into_iter().zip(samples) {
+        print_samples(&format!("Telemetry {mode}, 4 payers"), &mut times);
+    }
 }
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -145,18 +208,19 @@ fn revision_cost() {
     }
 }
 
-fn parallel(workers: usize, calls: usize, run: impl Fn() + Sync) -> Duration {
+fn parallel(workers: usize, calls: usize, run: impl Fn(usize) + Sync) -> Duration {
     let ready = Barrier::new(workers + 1);
     let start = Barrier::new(workers + 1);
 
     std::thread::scope(|scope| {
         let mut tasks = Vec::new();
-        for _ in 0..workers {
-            tasks.push(scope.spawn(|| {
+        let (ready, start, run) = (&ready, &start, &run);
+        for worker in 0..workers {
+            tasks.push(scope.spawn(move || {
                 ready.wait();
                 start.wait();
                 for _ in 0..calls {
-                    run();
+                    run(worker);
                 }
             }));
         }
@@ -180,18 +244,41 @@ fn contention() {
             || {
                 let client = client();
                 let hold = reserve(&client, 1);
-                parallel(workers, 100_000 / workers, || dispatch(&hold))
+                parallel(workers, 100_000 / workers, |_| dispatch(&hold))
             },
         );
-        measure(&format!("{workers} workers, shared store"), 4000, || {
-            let client = client();
-            let elapsed = parallel(workers, 4000 / workers, || {
-                let hold = reserve(&client, 4);
-                dispatch(&hold);
+        for (label, disjoint, separate) in [
+            ("shared payers", false, false),
+            ("disjoint payers", true, false),
+            ("disjoint payers, separate clients", true, true),
+        ] {
+            measure(&format!("{workers} workers, {label}"), 40_000, || {
+                let clients: Vec<_> = (0..workers).map(|_| client()).collect();
+                let assignments: Vec<_> = (0..workers)
+                    .map(|worker| {
+                        let client = &clients[if separate { worker } else { 0 }];
+                        let first = if disjoint {
+                            u8::try_from(worker * 4).unwrap()
+                        } else {
+                            0
+                        };
+                        (client, first)
+                    })
+                    .collect();
+                let elapsed = parallel(workers, 40_000 / workers, |worker| {
+                    let (client, first) = assignments[worker];
+                    let amounts = (first..first + 4).map(|i| (Payer(i), 100)).collect();
+                    let hold = block_on(client.reserve(amounts, [100])).unwrap();
+                    dispatch(&hold);
+                });
+                for (client, first) in assignments {
+                    for i in first..first + 4 {
+                        assert_eq!(client.available(&Payer(i)), 100_000);
+                    }
+                }
+                elapsed
             });
-            assert_eq!(client.available(&Payer(0)), 100_000);
-            elapsed
-        });
+        }
     }
 }
 
@@ -209,14 +296,51 @@ mod remote {
 
     #[tokio::test]
     #[ignore = "release timing probe with disposable CALCUGATOR_TEST_REDIS_URL"]
-    async fn redis_admission() {
-        let store = Arc::new(
+    async fn redis_reporting() {
+        let store = store();
+        let client =
+            RedisClient::new(store, Duration::from_secs(60), |_| Charge::Meter(0)).unwrap();
+        let _hold = client.reserve(charges(32), [100]).await.unwrap();
+        for n in [1, 4, 32] {
+            let keys: Vec<_> = (0..n).map(Payer).collect();
+            let mut samples = [[0; 9]; 2];
+            for round in 0..10 {
+                for index in [round % 2, 1 - round % 2] {
+                    let start = Instant::now();
+                    for _ in 0..50 {
+                        if index == 1 {
+                            black_box(client.report(&keys).await.unwrap());
+                        } else {
+                            for key in &keys {
+                                black_box(client.usage(key).await.unwrap());
+                            }
+                        }
+                    }
+                    if round > 0 {
+                        samples[index][round - 1] = start.elapsed().as_nanos() / 50;
+                    }
+                }
+            }
+            for (mode, mut times) in ["serial usage", "report"].into_iter().zip(samples) {
+                print_samples(&format!("Redis {mode}, {n} payers"), &mut times);
+            }
+        }
+    }
+
+    fn store() -> Arc<RedisStore> {
+        Arc::new(
             RedisStore::new(RedisConfig {
                 url: &std::env::var("CALCUGATOR_TEST_REDIS_URL").unwrap(),
                 namespace: &format!("timing_{}", rand::random::<u128>()),
             })
             .unwrap(),
-        );
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "release timing probe with disposable CALCUGATOR_TEST_REDIS_URL"]
+    async fn redis_admission() {
+        let store = store();
         let make_client = || {
             RedisClient::new(store.clone(), Duration::from_secs(10), |_| Charge::Meter(0)).unwrap()
         };
@@ -284,11 +408,7 @@ mod remote {
             ("Reused client", warm),
             ("Reused client, published", configured),
         ] {
-            samples.sort_unstable();
-            println!(
-                "{label}: {} ns/op ({}–{})",
-                samples[4], samples[0], samples[8]
-            );
+            print_samples(label, &mut samples);
         }
     }
 }

@@ -1,7 +1,7 @@
 # Measure shared quota accounting
 
 Use the [quota probe](../tests/quota_bench.rs) to
-measure local accounting, contention, and Redis admission separately.
+measure accounting, live reports, telemetry, contention, and Redis admission.
 The probe excludes operation execution and provider work.
 
 ## Run the probe
@@ -12,14 +12,52 @@ root, run the following command with your Redis URL.
 
 ```sh
 CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:57139/ \
-  cargo test --release --locked -p calcugator --features redis \
+  cargo test --release --locked -p calcugator --all-features \
   --test quota_bench -- --ignored --nocapture --test-threads=1
 ```
 
-Expect five passing tests. Each row reports the median of nine round
+Expect eight passing tests. Each row reports the median of nine round
 averages after one warmup round. Parentheses show the minimum and maximum
 round averages. These are elapsed times per completed operation, including
 when several workers run concurrently.
+
+## Live reports
+
+Use `usage` for one balance. Use `report` when you need several payers
+at the same store time. On loopback Redis, one four-payer report took
+about a third of the time of four sequential reads.
+
+| Payers | Memory sequential (ns) | Memory report (ns) | Redis sequential (µs) | Redis report (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 27 | 47 | 37.8 | 38.5 |
+| 4 | 112 | 70 | 148.2 | 45.1 |
+| 32 | 891 | 458 | 1,181.8 | 110.9 |
+
+Each operation reads the entire set while one reservation holds units
+for 32 allowance payers. Each round measures 5,000 sets in memory or
+50 sets on a reused Redis connection. Sequential reads can observe
+different states if another client updates a balance between reads.
+The probe excludes concurrent writes and Redis pipelining.
+
+The report and telemetry samples used Rust 1.100.1 on arm64 macOS and
+Redis 8.12.2 over loopback.
+
+## Best-effort telemetry
+
+The `memory_telemetry` probe rotates the order of three modes each round.
+Each mode runs 2,000 four-payer reservations with one dispatch and a full
+refund. The probe drains the larger queue outside the timed interval and
+checks that only the one-slot queue drops events.
+
+| Mode | Time per reservation (ns) |
+| --- | ---: |
+| Disabled | 382 (374–447) |
+| Enqueue into 16,384 slots | 442 (418–489) |
+| Drop when full | 433 (411–489) |
+
+The median cost of enabling telemetry was about 60 ns in this run.
+The ranges overlap. The probe excludes concurrent consumers, tracing
+subscribers and export costs.
 
 ## In-memory reservations
 
@@ -167,11 +205,22 @@ Each round uses a fresh client.
 
 | Work per round | One worker (ns/op) | Four workers (ns/op) |
 | --- | ---: | ---: |
-| 100,000 dispatch and finish pairs on one reservation | 36 (31–47) | 127 (121–132) |
-| 4,000 four-payer reservations on one store, one call each | 491 (473–528) | 1,743 (1,672–1,787) |
+| 100,000 dispatch and finish pairs on one reservation | 24 (24–25) | 78 (66–94) |
+| 40,000 reservations, same four payers | 443 (408–772) | 1,385 (1,233–1,906) |
+| 40,000 reservations, four distinct payers per worker, one client | 406 (396–409) | 1,994 (1,950–2,023) |
+| 40,000 reservations, four distinct payers and one client per worker | 414 (402–422) | 156 (150–168) |
 
-The workers contend on one store. This probe includes thread scheduling
-and doesn't isolate the time spent waiting for a lock.
+These baseline samples used commit `86266300` with the expanded probe.
+Each reservation includes one dispatch and a full refund. Even disjoint
+payers share the client's lock. Separate clients show the potential gain
+when [budgets are independent](../docs/how-to/reserve.md#reduce-contention-between-independent-tenants).
+The probe includes thread scheduling and doesn't isolate lock wait time.
+
+Preparing the debit list before taking the client lock removed a temporary
+map. In a separate allocation count over 1,000 warmed-up reservations,
+allocations per reservation fell from 10 to 9 for four payers and from
+20 to 16 for 32 payers. Repeated timing runs showed no consistent
+improvement in throughput under contention.
 
 ## Redis admission
 
