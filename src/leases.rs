@@ -580,3 +580,13 @@ impl<K: Bucket> MemoryStore<K> {
         Ok(count)
     }
 }
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "Read the snapshot on first poll"
+)]
+impl<K: Bucket + Send + Sync> crate::QuotaReporter<K> for MemoryStore<K> {
+    async fn report(&self, keys: &[K]) -> Result<crate::QuotaReport<K>, Error> {
+        self.lock()?.buckets.report(keys)
+    }
+}

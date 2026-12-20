@@ -12,6 +12,7 @@
 //!    charges the full reservation.
 //!
 //! Read a payer's live [`Usage`] with [`MemoryClient::usage`] or `RedisClient::usage`.
+//! Use [`QuotaReporter::report`] to read multiple balances at one store time.
 //! Use [`QuotaAdmin`] to publish plans and manage session grants. For direct
 //! control over replay and settlement, see the [`leases`] protocol.
 #![cfg_attr(doctest, doc = include_str!("../README.md"))]
@@ -19,8 +20,10 @@
 #![cfg_attr(doctest, doc = include_str!("../docs/reference/quota.md"))]
 
 mod client;
+mod report;
 mod sliding;
 pub use client::{MemoryClient, QuotaClient};
+pub use report::{Availability, PayerReport, QuotaReport, QuotaReporter};
 pub use sliding::Precision;
 pub mod leases;
 pub use leases::reservation::{Charge, Dispatch, Reservation};
@@ -366,13 +369,6 @@ pub enum Usage {
         /// Outstanding debits, including expired holds awaiting cleanup.
         held: u64,
     },
-    /// Rolling counters combine outstanding and settled debits.
-    Sliding {
-        /// Current rolling limit.
-        capacity: u64,
-        /// Units still counted in the window, including outstanding maxima.
-        used: u64,
-    },
 }
 
 impl Usage {
@@ -386,7 +382,6 @@ impl Usage {
                 spent,
                 held,
             } => capacity.saturating_sub(held).saturating_sub(spent),
-            Self::Sliding { capacity, used } => capacity.saturating_sub(used),
         }
     }
 }
@@ -492,16 +487,18 @@ impl<K: Bucket> Ledger<K> {
         }
         let policy = self.policy(key, default);
         let capacity = policy.capacity();
-        if let Policy::SlidingWindow { .. } = policy {
+        let (spent, held) = if let Policy::SlidingWindow { .. } = policy {
             let used = self.windows.used(key, self.now);
-            Usage::Sliding { capacity, used }
+            let held = self.windows.held(key);
+            (used - held, held)
         } else {
             let Balance { spent, held, .. } = self.balance(key, policy);
-            Usage::Balance {
-                capacity,
-                spent,
-                held,
-            }
+            (spent, held)
+        };
+        Usage::Balance {
+            capacity,
+            spent,
+            held,
         }
     }
 
@@ -893,11 +890,11 @@ impl<K: Bucket> MemoryHold<K> {
         let mut updates = Vec::with_capacity(self.amounts.len());
         for (&(ref key, amount, policy), refund) in self.amounts.iter().zip(refunds) {
             if let Some(at) = policy.sliding_expiry(self.admitted) {
-                if refund > 0 && at > ledger.now.as_nanos() {
-                    if !ledger.windows.can_refund(key, at, refund) {
+                if at > ledger.now.as_nanos() {
+                    if !ledger.windows.can_release(key, at, amount) {
                         return None;
                     }
-                    credits.push((key, at, refund));
+                    credits.push((key, at, amount, refund));
                 }
                 continue;
             }
@@ -923,8 +920,8 @@ impl<K: Bucket> MemoryHold<K> {
                 },
             ));
         }
-        for (key, at, refund) in credits {
-            ledger.windows.refund(key, at, refund);
+        for (key, at, amount, refund) in credits {
+            ledger.windows.release(key, at, amount, refund);
         }
         for (key, policy, b) in updates {
             ledger.save(key, policy, b);

@@ -1,7 +1,7 @@
 //! Run the portable contract against the public stores. See docs/development/conformance.md.
 use calcugator::{
-    Bucket, BucketConfig, Charge, Error, MemoryStore, Policy, Precision, QuotaAdmin, QuotaStore,
-    Recovery, ReserveError, Usage,
+    Availability, Bucket, BucketConfig, Charge, Error, MemoryStore, Policy, Precision, QuotaAdmin,
+    QuotaReport, QuotaReporter, QuotaStore, Recovery, ReserveError, Usage,
     leases::{Outcome, Request, ReservationId, Status},
 };
 use serde::Deserialize;
@@ -147,6 +147,7 @@ enum Operation {
     Settle(String, Amounts),
     Sweep(u16),
     Usage(String),
+    Report(Vec<String>),
     Publish(String, String),
     Create(String),
     Close(String),
@@ -232,12 +233,40 @@ fn snapshot(usage: Usage) -> Value {
             spent,
             held,
         } => json!({"capacity":capacity,"spent":spent,"held":held,"free":free}),
-        Usage::Sliding { capacity, used } => json!({"capacity":capacity,"used":used,"free":free}),
     }
 }
 
+fn report_json(report: QuotaReport<Key>) -> Value {
+    let mut payers = serde_json::Map::new();
+    for (key, row) in report.payers {
+        let state = match row.availability() {
+            Availability::Available => "available",
+            Availability::Temporary => "temporary",
+            Availability::Exhausted => "exhausted",
+            Availability::Closed => "closed",
+        };
+        let mut fields = match row.usage {
+            Usage::Blocked => json!({"free": 0}),
+            usage @ Usage::Balance { .. } => snapshot(usage),
+        };
+        fields["state"] = json!(state);
+        for (name, value) in [
+            ("revision", row.revision),
+            ("refill_per_sec", row.refill_per_sec),
+            ("reset_at_ms", row.reset_at_ms),
+            ("next_expiry_ms", row.next_expiry_ms),
+        ] {
+            if let Some(value) = value {
+                fields[name] = json!(value);
+            }
+        }
+        payers.insert(key.0, fields);
+    }
+    json!({"as_of_ms":report.as_of_ms, "payers":payers})
+}
+
 trait Fixture {
-    type Store: QuotaStore<Key> + QuotaAdmin<Key> + 'static;
+    type Store: QuotaStore<Key> + QuotaAdmin<Key> + QuotaReporter<Key> + 'static;
     fn store(&self) -> &Arc<Self::Store>;
     async fn advance(&mut self, ms: u64);
     async fn usage(&self, key: &Key) -> Usage;
@@ -297,6 +326,10 @@ impl Scenario {
                         .settle(&request(name), &self.amounts(amounts))
                         .await
                         .map_or_else(failure, terminal),
+                    Operation::Report(names) => {
+                        let keys: Vec<_> = names.iter().map(|name| self.key(name)).collect();
+                        store.report(&keys).await.map_or_else(failure, report_json)
+                    }
                     Operation::Usage(name) => snapshot(fixture.usage(&self.key(name)).await),
                     Operation::Sweep(limit) => {
                         let count = store

@@ -42,12 +42,19 @@ async fn expiry_uses_admission_time_with_subsecond_boundaries() {
     store.advance(Duration::from_nanos(1)).unwrap();
     let both = BTreeMap::from([(Exact, CAPACITY), (Rotating(10), CAPACITY)]);
     let old = store.reserve(both, [CAPACITY]).await.unwrap();
+    let report = calcugator::QuotaReporter::report(&store, &[Exact, Rotating(10)])
+        .await
+        .unwrap();
+    assert_eq!(report.as_of_ms, 0);
+    assert_eq!(report.payers[&Exact].next_expiry_ms, Some(10_001));
+    assert_eq!(report.payers[&Rotating(10)].next_expiry_ms, Some(11_000));
     store.advance(Duration::from_nanos(9_999_999_999)).unwrap();
     assert_eq!(
         store.usage(&Exact).unwrap(),
-        calcugator::Usage::Sliding {
+        calcugator::Usage::Balance {
             capacity: CAPACITY,
-            used: CAPACITY,
+            spent: 0,
+            held: CAPACITY,
         }
     );
     assert_eq!(store.available(&Exact), 0);
@@ -142,6 +149,14 @@ async fn lease_expiry_keeps_the_maximum_until_the_original_window_ends() {
     let old = store.reserve_one(Long, [CAPACITY]).await.unwrap();
     store.advance(Duration::from_secs(60)).unwrap();
     drop(old);
+    assert_eq!(
+        store.usage(&Long).unwrap(),
+        calcugator::Usage::Balance {
+            capacity: CAPACITY,
+            spent: CAPACITY,
+            held: 0,
+        }
+    );
     assert_eq!(store.available(&Long), 0);
     store.advance(Duration::from_secs(60)).unwrap();
     assert_eq!(store.available(&Long), CAPACITY);

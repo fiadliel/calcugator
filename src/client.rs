@@ -365,3 +365,15 @@ impl<K: Bucket + Send + Sync + 'static> QuotaClient<K> for MemoryClient<K> {
         self.reserve_configured(amounts, limits, configs)
     }
 }
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "Read the snapshot on first poll"
+)]
+impl<K: Bucket + Send + Sync> crate::QuotaReporter<K> for MemoryClient<K> {
+    async fn report(&self, keys: &[K]) -> Result<crate::QuotaReport<K>, Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh()?;
+        local.buckets.report(keys)
+    }
+}

@@ -76,6 +76,11 @@ def test_scenario(client: Redis, case: dict[str, Any]) -> None:
                 actual = store.settle(requests[args[0]], args[1])
             case "race":
                 actual = race(store, requests[args[0]], requests[args[1]])
+            case "report":
+                try:
+                    actual = store.report(args)
+                except ValueError:
+                    actual = "invalid_bucket"
             case "usage":
                 actual = store.usage(args)
             case "sweep":

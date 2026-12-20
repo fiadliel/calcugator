@@ -61,6 +61,7 @@ same scenarios through redis-py and replay reservations between languages.
 | `race` | Two request names | Start both together, wait for both, then place the open result first. Either worker can win. |
 | `settle` | Request name and final payer amounts | Outcome or error code |
 | `sweep` | Positive batch limit | Check that the processed count is between zero and the limit. Return `swept`. Internal cleanup counts can differ. |
+| `report` | Array of payer names | [Live report](../reference/contract.md#live-reports) or `invalid_bucket` |
 | `usage` | Payer name | Snapshot with `free` or `blocked` |
 | `publish` | Payer name and plan name | `published` or error code |
 | `create`, `close`, `retire` | Payer name | `active`, `closed`, `pending`, `retired` or error code |

@@ -63,6 +63,7 @@ fairness requirement.
 | Reserve | Hold every maximum or deny the entire request. Return `open` with remaining lifetime in ms, a terminal outcome on replay, a denial or an error. |
 | Settle | Submit the original request and final units for every payer, including zeros. Each amount must be at most its maximum. Return `settled`, `expired` or an error. |
 | Sweep | Process at most the positive batch limit of due holds, receipts and cleanup records. Return the count. Portable callers use at most 256. |
+| Report | Read all requested payers at one instant under the [live report rules](#live-reports). |
 | Usage | Return a coherent [live snapshot](quota.md#live-quota-usage) for one payer. A read grants no capacity. |
 | Publish | Apply one [plan revision](quota.md#tenant-plan-changes). An identical retry succeeds. Preserve prior spending, holds and receipt terms. |
 | Create grant | Activate a unique grant before its exclusive creation deadline. Retrying an active grant preserves its state even after the deadline. |
@@ -75,11 +76,38 @@ settlement releases unused units. Concurrent slots return in full. Fixed
 and sliding windows attribute work to admission time. Sweep expiry charges
 the maximum and releases slots. Run sweeps even when workers stop.
 
-For live balances report capacity, spent and held separately. Sliding
-windows report capacity and combined usage. Clamp only free capacity to
+For live balances report capacity, spent and held separately, including
+for rolling windows. Clamp only free capacity to
 zero on a downgrade. A closed allowance or absent grant reports `blocked`.
 Follow the [grant identity and recovery rules](quota.md#session-grants)
 before deleting a marker.
+
+## Live reports
+
+Supply a nonempty list of distinct payers. Empty lists, duplicate keys
+or duplicate encodings return `invalid_bucket`. Fail the whole operation
+on error. Return `as_of_ms` (store time rounded down to milliseconds) and
+`payers` keyed by payer identity. Use one snapshot for plans, clock and
+balances. Apply elapsed time without settling or sweeping leases.
+
+Each open row includes `capacity`, `spent`, `held`, `free` and `state`.
+Free units are `max(0, capacity - spent - held)`. Count only debits still
+in the current window. Report an expired hold as held until the store
+processes expiry or the debit ages out. Classify availability of one unit
+in this order.
+
+| State | Condition |
+| --- | --- |
+| `closed` | Closed allowance or missing grant. Return only this state and `free: 0`. |
+| `available` | At least one unit is free. |
+| `exhausted` | Capacity is zero, or spent units alone meet or exceed a nonrenewing limit. |
+| `temporary` | A release, refill or window expiry could restore capacity. |
+
+Include `revision` for published plans, including revision zero. Preserve
+all 64 bits. Include `refill_per_sec` for token buckets even when zero.
+Include `reset_at_ms` for the next fixed boundary and `next_expiry_ms` for
+the earliest nonempty rolling counter. Round expiry up to milliseconds.
+Omit inapplicable fields. These times don't guarantee admission.
 
 ## Deadlines and replay
 

@@ -27,13 +27,15 @@ uv installs the dependencies from [uv.lock](uv.lock). Expect this output.
 
 ```text
 Before settlement: {'capacity': 10, 'spent': 0, 'held': 5, 'free': 5}
-After settlement: {'capacity': 10, 'spent': 3, 'held': 0, 'free': 7}
-Provider: {'capacity': 1, 'spent': 0, 'held': 0, 'free': 1}
+After settlement: {'capacity': 10, 'free': 7, 'state': 'available', 'spent': 3, 'held': 0}
+Provider: {'capacity': 1, 'free': 1, 'state': 'available', 'spent': 0, 'held': 0}
 ```
 
 The [demo source](demo.py) reserves five credits and one provider slot
 together. The simulated call uses three credits. Settlement refunds two
-and releases the slot.
+and releases the slot. The call `store.report(["tenant", "provider"])`
+reads both payers at one instant. Use `report["as_of_ms"]` for the store
+timestamp and `report["payers"]` for the [live rows](../../docs/reference/contract.md#live-reports).
 
 ## Check the contract
 
@@ -43,7 +45,7 @@ In the same terminal, run the formatting, lint, type and behavioral checks.
 mise run check
 ```
 
-Expect 10 passing tests. The [Python runner](test_contract.py) uses the
+Expect 11 passing tests. The [Python runner](test_contract.py) uses the
 same [scenarios](../../spec/conformance.json) and
 [wire vector](../../spec/redis-reservation.json) as Rust. It advances the
 clock only in fresh test namespaces.

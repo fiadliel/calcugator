@@ -3,10 +3,10 @@
 import json
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from redis import Redis
 
@@ -101,6 +101,39 @@ class Request:
             str(self.ttl_ms),
             self.payload,
         )
+
+
+class QuotaReport(TypedDict):
+    as_of_ms: int
+    payers: dict[str, dict[str, int | str]]
+
+
+def payer_report(row: list[Any]) -> dict[str, int | str]:
+    kind, capacity, spent, held, revision, rate, reset, expiry = row
+    if kind == "blocked":
+        return {"free": 0, "state": "closed"}
+    free = max(0, capacity - spent - held)
+    if free:
+        state = "available"
+    elif capacity == 0 or (
+        spent >= capacity and rate <= 0 and not reset and not expiry
+    ):
+        state = "exhausted"
+    else:
+        state = "temporary"
+    fields: dict[str, int | str] = {"capacity": capacity, "free": free, "state": state}
+    if kind != "balance":
+        raise RuntimeError(f"Unknown report row {kind}")
+    fields.update(spent=spent, held=held)
+    if revision:
+        fields["revision"] = int(revision)
+    if rate >= 0:
+        fields["refill_per_sec"] = rate
+    if reset:
+        fields["reset_at_ms"] = reset
+    if expiry:
+        fields["next_expiry_ms"] = expiry
+    return fields
 
 
 class Store:
@@ -210,6 +243,22 @@ class Store:
             result["seconds"] = value
         return result
 
+    def report(self, names: Sequence[str]) -> QuotaReport:
+        """Read all requested payers at one Redis clock instant."""
+        if isinstance(names, str) or not names or len(set(names)) != len(names):
+            raise ValueError("Expected a nonempty sequence of distinct payers")
+        ordered = sorted(names)
+        payload = compact([self.defaults[name] for name in ordered])
+        code, now, rows = self._call("report", payload=payload)
+        if code != "report" or not isinstance(rows, list) or len(rows) != len(ordered):
+            raise RuntimeError("Incomplete quota report")
+        return {
+            "as_of_ms": now,
+            "payers": {
+                name: payer_report(row) for name, row in zip(ordered, rows, strict=True)
+            },
+        }
+
     def usage(self, name: str) -> Result:
         code, capacity, used, held = self._call(
             "usage", payload=compact([self.defaults[name]])
@@ -217,12 +266,6 @@ class Store:
         match code:
             case "blocked":
                 return "blocked"
-            case "sliding":
-                return {
-                    "capacity": capacity,
-                    "used": used,
-                    "free": max(0, capacity - used),
-                }
             case "balance":
                 return {
                     "capacity": capacity,

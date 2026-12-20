@@ -115,10 +115,16 @@
         [{"publish":["tenant","other"]},"revision_conflict"],
         [{"publish":["tenant","first"]},"revision_conflict"],
         [{"usage":"tenant"},{"capacity":2,"spent":0,"held":6,"free":0}],
+        [{"report":["tenant"]},{"as_of_ms":4102444800000,"payers":{
+          "tenant":{"capacity":2,"spent":0,"held":6,"free":0,"revision":2,"state":"temporary"}
+        }}],
         [{"reserve":"stale"},{"denied":"refresh_plan","payer":"tenant"}],
         [{"reserve":"old"},{"open_ms":3000}],
         [{"settle":["old",{"tenant":3}]},"settled"],
         [{"usage":"tenant"},{"capacity":2,"spent":3,"held":0,"free":0}],
+        [{"report":["tenant"]},{"as_of_ms":4102444800000,"payers":{
+          "tenant":{"capacity":2,"spent":3,"held":0,"free":0,"revision":2,"state":"exhausted"}
+        }}],
         [{"reserve":"new"},{"denied":"request_quota","payer":"tenant"}]
       ]
     },
@@ -148,16 +154,28 @@
     {
       "name":"Rolling counter rounds admission up",
       "payers":{"x":{"sliding":{"capacity":5,"period_secs":4,"slices":2}}},
-      "requests":{"a":{"nonce":1,"ttl_ms":9000,"amounts":{"x":5}}},
+      "requests":{
+        "a":{"nonce":1,"ttl_ms":9000,"amounts":{"x":5}},
+        "b":{"nonce":2,"ttl_ms":100,"amounts":{"x":2}}
+      },
       "steps":[
         [{"advance":1},"advanced"],
         [{"reserve":"a"},{"open_ms":9000}],
-        [{"usage":"x"},{"capacity":5,"used":5,"free":0}],
+        [{"usage":"x"},{"capacity":5,"spent":0,"held":5,"free":0}],
         [{"settle":["a",{"x":3}]},"settled"],
-        [{"advance":5998},"advanced"],
-        [{"usage":"x"},{"capacity":5,"used":3,"free":2}],
+        [{"report":["x"]},{"as_of_ms":4102444800001,"payers":{
+          "x":{"capacity":5,"spent":3,"held":0,"free":2,"state":"available","next_expiry_ms":4102444806000}
+        }}],
+        [{"reserve":"b"},{"open_ms":100}],
+        [{"usage":"x"},{"capacity":5,"spent":3,"held":2,"free":0}],
+        [{"advance":100},"advanced"],
+        [{"sweep":1},"swept"],
+        [{"advance":5898},"advanced"],
+        [{"report":["x"]},{"as_of_ms":4102444805999,"payers":{
+          "x":{"capacity":5,"spent":5,"held":0,"free":0,"state":"temporary","next_expiry_ms":4102444806000}
+        }}],
         [{"advance":1},"advanced"],
-        [{"usage":"x"},{"capacity":5,"used":0,"free":5}]
+        [{"usage":"x"},{"capacity":5,"spent":0,"held":0,"free":5}]
       ]
     },
     {
@@ -174,12 +192,56 @@
         [{"close":"session"},"closed"],
         [{"reserve":"b"},{"denied":"allowance_closed","payer":"session"}],
         [{"settle":["a",{"session":1}]},"settled"],
+        [{"report":["session"]},{"as_of_ms":4102444801000,"payers":{"session":{"state":"closed","free":0}}}],
         [{"retire":"session"},"pending"],
         [{"advance":59000},"advanced"],
         [{"sweep":32},"swept"],
         [{"retire":"session"},"retired"],
         [{"create":"session"},"allowance_closed"],
         [{"usage":"session"},"blocked"]
+      ]
+    },
+    {
+      "name":"One clock and current plans across policy types",
+      "payers":{
+        "slot":{"concurrent":1},
+        "credits":{"allowance":7},
+        "rate":{"token":{"capacity":6,"refill_per_sec":0}},
+        "window":{"window":{"capacity":5,"period_secs":5,"offset_secs":1}},
+        "rolling":{"sliding":{"capacity":4,"period_secs":4,"slices":2}},
+        "zero":{"token":{"capacity":0,"refill_per_sec":0}}
+      },
+      "plans":{"rate2":{"revision":18446744073709551615,"policy":{"token":{"capacity":8,"refill_per_sec":2}}}},
+      "requests":{
+        "a":{"nonce":9,"ttl_ms":10000,"amounts":{"slot":1,"credits":7,"rate":8,"window":5,"rolling":4},"plans":{"rate":"rate2"}}
+      },
+      "steps":[
+        [{"report":[]},"invalid_bucket"],
+        [{"report":["rate","rate"]},"invalid_bucket"],
+        [{"publish":["rate","rate2"]},"published"],
+        [{"advance":1},"advanced"],
+        [{"reserve":"a"},{"open_ms":10000}],
+        [{"report":["window","slot","rate","credits","rolling","zero"]},{"as_of_ms":4102444800001,"payers":{
+          "credits":{"capacity":7,"spent":0,"held":7,"free":0,"state":"temporary"},
+          "slot":{"capacity":1,"spent":0,"held":1,"free":0,"state":"temporary"},
+          "rate":{"capacity":8,"spent":0,"held":8,"free":0,"refill_per_sec":2,"revision":18446744073709551615,"state":"temporary"},
+          "window":{"capacity":5,"spent":0,"held":5,"free":0,"reset_at_ms":4102444801000,"state":"temporary"},
+          "rolling":{"capacity":4,"spent":0,"held":4,"free":0,"next_expiry_ms":4102444806000,"state":"temporary"},
+          "zero":{"capacity":0,"spent":0,"held":0,"free":0,"refill_per_sec":0,"state":"exhausted"}
+        }}],
+        [{"settle":["a",{"slot":1,"credits":7,"rate":8,"window":5,"rolling":3}]},"settled"],
+        [{"advance":999},"advanced"],
+        [{"report":["window","slot","rate","credits","rolling"]},{"as_of_ms":4102444801000,"payers":{
+          "credits":{"capacity":7,"spent":7,"held":0,"free":0,"state":"exhausted"},
+          "slot":{"capacity":1,"spent":0,"held":0,"free":1,"state":"available"},
+          "rate":{"capacity":8,"spent":6,"held":0,"free":2,"refill_per_sec":2,"revision":18446744073709551615,"state":"available"},
+          "window":{"capacity":5,"spent":0,"held":0,"free":5,"reset_at_ms":4102444806000,"state":"available"},
+          "rolling":{"capacity":4,"spent":3,"held":0,"free":1,"next_expiry_ms":4102444806000,"state":"available"}
+        }}],
+        [{"advance":5000},"advanced"],
+        [{"report":["rolling"]},{"as_of_ms":4102444806000,"payers":{
+          "rolling":{"capacity":4,"spent":0,"held":0,"free":4,"state":"available"}
+        }}]
       ]
     }
   ]

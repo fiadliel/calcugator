@@ -224,10 +224,6 @@ impl RedisStore {
                 spent,
                 held,
             }),
-            "sliding" => Ok(Usage::Sliding {
-                capacity,
-                used: spent,
-            }),
             _ => Err(Error::Backend),
         }
     }
@@ -369,6 +365,50 @@ fn encode<K: RedisKey>(
         ));
     }
     serde_json::to_string(&rows).map_err(|_| Error::InvalidBucket)
+}
+
+impl<K: RedisKey + Send + Sync> crate::QuotaReporter<K> for RedisStore {
+    async fn report(&self, keys: &[K]) -> Result<crate::QuotaReport<K>, Error> {
+        use crate::{PayerReport, QuotaReport, Usage};
+        type Row = (String, u64, u64, u64, String, i64, u64, u64);
+        let amounts: BTreeMap<_, _> = keys.iter().cloned().map(|key| (key, 0)).collect();
+        if amounts.is_empty() || amounts.len() != keys.len() {
+            return Err(Error::InvalidBucket);
+        }
+        let payload = encode(&amounts, &BTreeMap::new())?;
+        let (code, as_of_ms, rows): (String, u64, Vec<Row>) =
+            self.invoke(["report", "", "", "", &payload, ""]).await?;
+        if code != "report" || rows.len() != amounts.len() {
+            return Err(Error::Backend);
+        }
+        let mut payers = BTreeMap::new();
+        for (key, (kind, capacity, spent, held, revision, rate, reset, expiry)) in
+            amounts.into_keys().zip(rows)
+        {
+            let usage = match kind.as_str() {
+                "blocked" => Usage::Blocked,
+                "balance" => Usage::Balance {
+                    capacity,
+                    spent,
+                    held,
+                },
+                _ => return Err(Error::Backend),
+            };
+            let row = PayerReport {
+                usage,
+                revision: if revision.is_empty() {
+                    None
+                } else {
+                    Some(revision.parse().map_err(|_| Error::Backend)?)
+                },
+                refill_per_sec: u64::try_from(rate).ok(),
+                reset_at_ms: (reset != 0).then_some(reset),
+                next_expiry_ms: (expiry != 0).then_some(expiry),
+            };
+            payers.insert(key, row);
+        }
+        Ok(QuotaReport { as_of_ms, payers })
+    }
 }
 
 impl<K: RedisKey + Send + Sync> crate::QuotaAdmin<K> for RedisStore {

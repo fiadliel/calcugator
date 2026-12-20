@@ -8,7 +8,7 @@ Use the [README dependencies](../../README.md#reserve-and-settle-credits).
 Replace the example application's `src/main.rs` with this file.
 
 ```rust
-use calcugator::{Bucket, Charge, MemoryClient, Policy, Recovery};
+use calcugator::{Bucket, Charge, MemoryClient, Policy, QuotaReporter, Recovery};
 use futures::executor::block_on;
 use std::{collections::BTreeMap, num::NonZeroU32};
 
@@ -51,9 +51,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let call = hold.dispatch([5])?;
     call.finish([3])?;
     drop(hold);
-    assert_eq!(client.available(&Tenant(7)), 97);
-    assert_eq!(client.available(&Daily(7)), 17);
-    assert_eq!(client.available(&Provider), 1);
+    let report = block_on(client.report(&[Tenant(7), Daily(7), Provider]))?;
+    assert_eq!(report.payers[&Tenant(7)].usage.available(), 97);
+    assert_eq!(report.payers[&Daily(7)].usage.available(), 17);
+    assert_eq!(report.payers[&Daily(7)].reset_at_ms, Some(86_400_000));
+    assert_eq!(report.payers[&Provider].usage.available(), 1);
     Ok(())
 }
 ```

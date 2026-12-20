@@ -356,6 +356,12 @@ where
     .unwrap_or_default()
 }
 
+impl<K: RedisKey + Send + Sync> crate::QuotaReporter<K> for RedisClient<K> {
+    async fn report(&self, keys: &[K]) -> Result<crate::QuotaReport<K>, Error> {
+        self.store.report(keys).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

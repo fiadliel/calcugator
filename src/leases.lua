@@ -36,13 +36,15 @@ local function expiry(p, admitted)
     local width = period/p[7]
     return math.ceil(admitted/width)*width + period
 end
+-- Each slice contains expiry, total debit and the part still held.
 local function rotate(b)
     local active = {}
     for _,slice in ipairs(b.slices or {}) do
         if slice[1] > now then
             active[#active+1] = slice
         else
-            b.spent = b.spent - slice[2]
+            b.spent = b.spent - (slice[2] - slice[3])
+            b.held = b.held - slice[3]
         end
     end
     b.slices = active
@@ -52,18 +54,21 @@ local function debit(b,p)
     local last = b.slices[#b.slices]
     if last and last[1] == at then
         last[2] = last[2] + p[4]
+        last[3] = last[3] + p[4]
     else
-        b.slices[#b.slices+1] = {at,p[4]}
+        b.slices[#b.slices+1] = {at,p[4],p[4]}
     end
-    b.spent = b.spent + p[4]
+    b.held = b.held + p[4]
 end
-local function refund(b,p,admitted,amount)
+local function releaseSlice(b,p,admitted,used)
     local at = expiry(p,admitted)
-    if at <= now or amount == 0 then return end
+    if at <= now then return end
     for i,slice in ipairs(b.slices) do
-        if slice[1] == at and slice[2] >= amount then
-            slice[2] = slice[2] - amount
-            b.spent = b.spent - amount
+        if slice[1] == at and slice[3] >= p[4] then
+            slice[2] = slice[2] - (p[4] - used)
+            slice[3] = slice[3] - p[4]
+            b.held = b.held - p[4]
+            b.spent = b.spent + used
             if slice[2] == 0 then table.remove(b.slices,i) end
             return
         end
@@ -103,7 +108,7 @@ local function save(changes)
     for name,b in pairs(changes) do
         -- Reservation IDs start with digits. Prefix bucket cleanup entries.
         local idle = 'b:'..name
-        if b.kind == 'sliding' and b.spent > 0 then
+        if b.kind == 'sliding' and b.held + b.spent > 0 then
             redis.call('ZADD',cleanup,b.slices[#b.slices][1],idle)
         elseif b.kind == 'window' and b.held + b.spent > 0 then
             redis.call('ZADD',cleanup,b.reset*1000,idle)
@@ -210,7 +215,7 @@ local function close(r, usage)
         if p[4] > 0 and (p[5] ~= 'window' or second < boundary(p,r.opened)) then
             local b = balance(published(p) or p)
             if b.kind == 'sliding' then
-                if usage then refund(b,p,r.admitted,p[4]-usage[i]) end
+                releaseSlice(b,p,r.admitted,usage and usage[i] or p[4])
             else
                 if b.held < p[4] then error('missing hold') end
                 b.held = b.held - p[4]
@@ -280,6 +285,23 @@ if op == 'sweep' then
     end
     return {'swept',#due+#idle,0}
 end
+if op == 'report' then
+    local rows = {}
+    for i,p in ipairs(cjson.decode(payload)) do
+        local plan, closed = published(p)
+        if closed or (p[5] == 'grant' and not plan) then
+            rows[i] = {'blocked',0,0,0,'',-1,0,0}
+        else
+            local effective = plan or p
+            local b = balance(effective)
+            local first = b.slices and b.slices[1]
+            rows[i] = {'balance', b.cap, b.spent, b.held,
+                       effective[8] or '', b.kind == 'token' and b.rate or -1,
+                       b.reset and b.reset*1000 or 0, first and first[1] or 0}
+        end
+    end
+    return {'report',now,rows}
+end
 if op == 'available' or op == 'usage' then
     local p = cjson.decode(payload)[1]
     local plan, closed = published(p)
@@ -289,7 +311,6 @@ if op == 'available' or op == 'usage' then
     end
     local b = balance(plan or p)
     if op == 'usage' then
-        if b.kind == 'sliding' then return {'sliding',b.cap,b.spent,0} end
         return {'balance',b.cap,b.spent,b.held}
     end
     return {'available',math.max(0,b.cap-b.held-b.spent),0}

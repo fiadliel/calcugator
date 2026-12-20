@@ -31,8 +31,9 @@ def main() -> None:
         outcome = store.settle(request, {"tenant": 3, "provider": 1})
         if outcome != "settled":
             raise RuntimeError(f"Settlement failed: {outcome}")
-        print("After settlement:", store.usage("tenant"))
-        print("Provider:", store.usage("provider"))
+        report = store.report(["tenant", "provider"])
+        print("After settlement:", report["payers"]["tenant"])
+        print("Provider:", report["payers"]["provider"])
 
 
 if __name__ == "__main__":

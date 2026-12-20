@@ -36,9 +36,16 @@ impl Precision {
 }
 
 #[derive(Default)]
+struct Counter {
+    total: u64,
+    held: u64,
+}
+
+#[derive(Default)]
 struct History {
     total: u64,
-    counters: BTreeMap<u128, u64>,
+    held: u64,
+    counters: BTreeMap<u128, Counter>,
 }
 
 pub(super) struct Windows<K> {
@@ -61,9 +68,10 @@ impl<K: Ord + Clone> Windows<K> {
             }
             if let Some((at, key)) = self.due.pop_first()
                 && let Some(history) = self.histories.get_mut(&key)
-                && let Some(units) = history.counters.remove(&at)
+                && let Some(counter) = history.counters.remove(&at)
             {
-                history.total -= units;
+                history.total -= counter.total;
+                history.held -= counter.held;
                 if history.total == 0 {
                     self.histories.remove(&key);
                 }
@@ -76,11 +84,12 @@ impl<K: Ord + Clone> Windows<K> {
         let Some(history) = self.histories.get_mut(key) else {
             return 0;
         };
-        while let Some((&at, &units)) = history.counters.first_key_value() {
+        while let Some((&at, counter)) = history.counters.first_key_value() {
             if at > now.as_nanos() {
                 break;
             }
-            history.total -= units;
+            history.total -= counter.total;
+            history.held -= counter.held;
             history.counters.pop_first();
             self.due.remove(&(at, key.clone()));
         }
@@ -91,9 +100,23 @@ impl<K: Ord + Clone> Windows<K> {
         total
     }
 
+    // Call after used() removes expired counters.
+    pub(super) fn held(&self, key: &K) -> u64 {
+        self.histories.get(key).map_or(0, |h| h.held)
+    }
+
+    pub(super) fn next_expiry(&self, key: &K) -> Option<u128> {
+        self.histories
+            .get(key)?
+            .counters
+            .first_key_value()
+            .map(|(&at, _)| at)
+    }
+
     // Called after used() and only for a shortage within capacity.
     pub(super) fn delay(&self, key: &K, now: Duration, mut missing: u64) -> Option<u64> {
-        for (&at, &units) in &self.histories.get(key)?.counters {
+        for (&at, counter) in &self.histories.get(key)?.counters {
+            let units = counter.total;
             if units >= missing {
                 return u64::try_from((at - now.as_nanos()).div_ceil(SECOND)).ok();
             }
@@ -105,28 +128,32 @@ impl<K: Ord + Clone> Windows<K> {
     pub(super) fn debit(&mut self, key: &K, at: u128, units: u64) {
         let history = self.histories.entry(key.clone()).or_default();
         let counter = history.counters.entry(at).or_default();
-        if *counter == 0 {
+        if counter.total == 0 {
             self.due.insert((at, key.clone()));
         }
-        *counter += units;
+        counter.total += units;
+        counter.held += units;
+        history.held += units;
         history.total += units;
     }
 
-    pub(super) fn can_refund(&self, key: &K, at: u128, units: u64) -> bool {
+    pub(super) fn can_release(&self, key: &K, at: u128, units: u64) -> bool {
         self.histories
             .get(key)
             .and_then(|h| h.counters.get(&at))
-            .is_some_and(|n| *n >= units)
+            .is_some_and(|counter| counter.held >= units)
     }
 
     // The ledger preflights every payer under the same lock.
-    pub(super) fn refund(&mut self, key: &K, at: u128, units: u64) {
+    pub(super) fn release(&mut self, key: &K, at: u128, maximum: u64, refund: u64) {
         if let Some(history) = self.histories.get_mut(key)
             && let Some(counter) = history.counters.get_mut(&at)
         {
-            *counter -= units;
-            history.total -= units;
-            if *counter == 0 {
+            counter.held -= maximum;
+            history.held -= maximum;
+            counter.total -= refund;
+            history.total -= refund;
+            if counter.total == 0 {
                 history.counters.remove(&at);
                 self.due.remove(&(at, key.clone()));
             }

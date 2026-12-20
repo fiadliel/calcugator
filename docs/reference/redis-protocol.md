@@ -38,7 +38,7 @@ calcugator:{demo}:v1:refs
 
 Send strings in all seven argument positions. A dash in the table means
 an empty string. Argument 7 is always `60000`, the replay window in
-milliseconds. Except for `usage`, the reply is an array of a string code and two integers
+milliseconds. Except for `usage` and `report`, the reply is an array of a string code and two integers
 `[code, value, index]`. Both integers default to zero.
 
 | 1. Operation | 2 | 3 | 4 | 5 | 6 | Success code and value |
@@ -47,6 +47,7 @@ milliseconds. Except for `usage`, the reply is an array of a string code and two
 | `reserve` | ID | issued ms | TTL ms | rows | – | `open`, remaining milliseconds |
 | `settle` | ID | issued ms | TTL ms | original rows | usage | `settled` |
 | `available` | – | – | – | default row | – | `available`, free units |
+| `report` | – | – | – | default rows | – | [Multi-payer report](#multi-payer-report) |
 | `usage` | – | – | – | default row | – | [Live usage](#live-usage) |
 | `publish` | – | – | – | plan row | default row | `published` |
 | `create_grant` | – | – | – | default row | – | `active` |
@@ -60,6 +61,24 @@ return `incompatible` for invalid transitions, `revision` for conflicting
 plans or `closed` for a blocked grant or allowance. See
 [plan changes](quota.md#tenant-plan-changes) and [grant rules](quota.md#session-grants).
 
+## Multi-payer report
+
+Send a nonempty array of unique default rows with zero debits. Validate
+the keys before calling the script. Expect `["report", as_of_ms, rows]`
+with one row per input in the same order. Reject incomplete replies.
+
+```text
+[kind, capacity, spent, held, revision, rate, reset_ms, expiry_ms]
+```
+
+For `balance`, revision is a padded decimal string or empty for a static
+policy. Rate is the token refill per second or -1 for other policies.
+Both timestamps use zero for absent values. The row
+`["blocked",0,0,0,"",-1,0,0]` represents a closed or missing budget.
+Compute free units and state using the [contract](contract.md#live-reports).
+Like other calls, the script updates the namespace clock on the primary.
+It doesn't modify payer balances or receipts.
+
 ## Live usage
 
 The `usage` operation returns four elements in one atomic read. See
@@ -68,7 +87,6 @@ The `usage` operation returns four elements in one atomic read. See
 | Reply | Free units |
 | --- | --- |
 | `["balance", capacity, spent, held]` | `max(0, capacity - spent - held)` |
-| `["sliding", capacity, used, 0]` | `max(0, capacity - used)` |
 | `["blocked", 0, 0, 0]` | Zero. The payer is closed or the grant is missing. |
 
 ## Payer rows

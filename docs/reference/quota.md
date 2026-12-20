@@ -66,6 +66,22 @@ milliseconds up to a total lease lifetime of `u32::MAX` milliseconds
 
 ## Live quota usage
 
+Import `calcugator::QuotaReporter` and call `client.report(&keys).await?`
+on either client or store. The [multi-payer example](../how-to/reserve.md)
+reads three balances at once. A handler that only reads reports can take
+`&impl QuotaReporter<K>`. Authorize the requested keys in your application.
+
+The report contains one store timestamp (`as_of_ms`) and a `payers` map.
+Read `row.usage.available()` for free units and `row.availability()` for
+the [one-unit availability state](contract.md#live-reports). Each row
+includes the published `revision`, token `refill_per_sec`, fixed-window
+`reset_at_ms` and earliest rolling `next_expiry_ms` when applicable.
+A rolling expiry can release only part of a balance.
+
+Memory reads hold one ledger lock. Redis reads run one script. An empty
+or duplicate key list fails with `Error::InvalidBucket`. Limit each request
+to the payers you need because other writers wait during the read.
+
 Call `client.usage(&payer)?` on `MemoryClient` or `client.usage(&payer).await?`
 on `RedisClient`. The corresponding stores offer the same methods.
 Each call reads one payer. Use `snapshot.available()` for free units from
@@ -74,7 +90,6 @@ that same read. A concurrent reservation can change the balance immediately.
 | Snapshot | What you can report |
 | --- | --- |
 | `Usage::Balance { capacity, spent, held }` | Current limit, charges still counting against it, and outstanding debits. |
-| `Usage::Sliding { capacity, used }` | Rolling limit and total debits in the window. The counters combine settled usage and outstanding maxima. |
 | `Usage::Blocked` | Closed allowance or missing grant. Free capacity is zero. Read the balance before closing if you need a snapshot. |
 
 For a 10-credit allowance, reserving 5 shows 0 spent, 5 held and 5 free.
@@ -445,8 +460,7 @@ The keys for buckets, configs, records, deadlines, cleanup, clock and allowance
 receipt counts (`refs`) share the
 `calcugator:{namespace}:v1:` prefix. The hash tag places them in one cluster
 slot so a global bucket can participate in every atomic reservation.
-The experimental record layout can change under this prefix. Use a fresh
-namespace if you have data from an earlier layout.
+Use the same script revision across clients sharing a namespace.
 
 The client connects directly to one writable primary. Cluster routing
 and failover are outside this experiment. Keep these keys exclusively
