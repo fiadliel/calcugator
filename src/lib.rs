@@ -770,38 +770,46 @@ impl<K: Bucket> Buckets<K> {
         self: &Arc<Self>,
         amounts: BTreeMap<K, u64>,
     ) -> Result<MemoryHold<K>, ReserveError<K>> {
-        self.reserve_configured(amounts, &BTreeMap::new())
+        self.reserve_configured(Self::prepare(&amounts), &BTreeMap::new())
+    }
+
+    // Build the hold directly from the request. Only the immutable defaults
+    // are safe to resolve before locking the client's accounting state.
+    fn prepare(amounts: &BTreeMap<K, u64>) -> Vec<(K, u64, Policy)> {
+        amounts
+            .iter()
+            .map(|(key, &amount)| (key.clone(), amount, key.policy()))
+            .collect()
     }
 
     fn reserve_configured(
         self: &Arc<Self>,
-        amounts: BTreeMap<K, u64>,
+        mut amounts: Vec<(K, u64, Policy)>,
         configs: &BTreeMap<K, BucketConfig>,
     ) -> Result<MemoryHold<K>, ReserveError<K>> {
         let mut ledger = self.0.lock().map_err(|_| Error::Internal)?;
-        let mut debits = Vec::with_capacity(amounts.len());
         let mut stale = None;
-        for (key, amount) in amounts {
-            let default = key.policy();
-            let config = configs.get(&key);
-            let policy = config.map_or(default, |plan| plan.policy);
-            if default.grant_deadline() != policy.grant_deadline() {
-                return Err(Error::InvalidBucket.into());
+        for (key, _, policy) in &mut amounts {
+            let config = configs.get(key);
+            if let Some(plan) = config {
+                if policy.grant_deadline() != plan.policy.grant_deadline() {
+                    return Err(Error::InvalidBucket.into());
+                }
+                *policy = plan.policy;
             }
-            if ledger.blocked(&key, default) {
-                return Err(ReserveError::denied(&key, Recovery::AllowanceClosed));
+            if ledger.blocked(key, *policy) {
+                return Err(ReserveError::denied(key, Recovery::AllowanceClosed));
             }
             // Closure takes precedence over a stale plan on an earlier payer.
-            if stale.is_none() && ledger.configs.get(&key) != config {
-                stale = Some(key);
-            } else if amount != 0 {
-                debits.push((key, amount, policy));
+            if stale.is_none() && ledger.configs.get(key) != config {
+                stale = Some(&*key);
             }
         }
         if let Some(key) = stale {
-            return Err(ReserveError::denied(&key, Recovery::RefreshPlan));
+            return Err(ReserveError::denied(key, Recovery::RefreshPlan));
         }
-        let amounts = debits;
+        // Zero amounts still participate in closure and revision checks.
+        amounts.retain(|(_, amount, _)| *amount != 0);
         // An impossible requirement takes precedence over temporary shortages.
         if let Some((key, _, _)) = amounts
             .iter()

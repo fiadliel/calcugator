@@ -100,7 +100,7 @@ impl<K: Bucket> Local<K> {
 
     fn open(
         &mut self,
-        amounts: BTreeMap<K, u64>,
+        amounts: Vec<(K, u64, crate::Policy)>,
         configs: &BTreeMap<K, BucketConfig>,
         ttl: Duration,
     ) -> Result<Ticket, ReserveError<K>> {
@@ -333,7 +333,7 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         let started = Instant::now();
         let deadline = started.checked_add(self.ttl).ok_or(Error::Internal)?;
         let local = self.local.clone();
-        let debits = amounts.clone();
+        let debits = Buckets::prepare(&amounts);
         let mut state = local.lock().map_err(|_| Error::Internal)?;
         let start = state.telemetry.enabled().then_some(started);
         let result = state.open(debits, &configs, self.ttl);

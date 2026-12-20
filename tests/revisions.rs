@@ -52,6 +52,23 @@ fn plan(revision: u64, policy: Policy) -> BucketConfig {
 }
 
 #[tokio::test]
+async fn zero_amounts_still_check_revisions_and_closure_before_debit() {
+    let client = MemoryClient::manual(|_| Charge::Fixed);
+    client.publish(Credits, plan(1, Credits.policy())).unwrap();
+    let amounts = BTreeMap::from([(Credits, 0), (Tokens, 1)]);
+    for expected in [Recovery::RefreshPlan, Recovery::AllowanceClosed] {
+        let Err(error) = client.reserve(amounts.clone(), [1]).await else {
+            panic!("ignored a zero-unit payer");
+        };
+        assert_eq!(error.recovery(), Some(expected));
+        assert_eq!(client.available(&Tokens), 8);
+        if expected == Recovery::RefreshPlan {
+            client.close_allowance(Credits).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn downgrade_preserves_debt_and_the_original_charge_mapping() {
     let client = MemoryClient::manual(|_| Charge::Fixed);
     drop(client.reserve_one(Credits, [3]).await.unwrap());

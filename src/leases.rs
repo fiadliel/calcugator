@@ -472,7 +472,7 @@ impl<K: Bucket> MemoryStore<K> {
             .ok_or(Error::InvalidDuration)?;
         let hold = state
             .buckets
-            .reserve_configured(request.amounts.clone(), &request.configs)?;
+            .reserve_configured(Buckets::prepare(&request.amounts), &request.configs)?;
         for key in request.amounts.keys() {
             if matches!(
                 key.policy(),
