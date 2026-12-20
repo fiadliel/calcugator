@@ -1,7 +1,7 @@
 //! Exercise the asynchronous protocol through its public API.
 use calcugator::{
-    Bucket, Charge, Lease, Recovery, Reservation, ReserveError,
-    leases::{Error, MemoryStore, Outcome, QuotaStore, Request, ReservationId, Status},
+    Bucket, Charge, Error, Lease, Recovery, Reservation, ReserveError,
+    leases::{MemoryStore, Outcome, QuotaStore, Request, ReservationId, Status},
 };
 use futures::{executor::block_on, future::pending, poll};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -44,7 +44,7 @@ fn lost_replies_do_not_repeat_debits_extend_leases_or_refund_twice() {
         let req = request(1, 1);
         let usage = BTreeMap::from([(Global, 1), (Tenant(1), 0)]);
         drop(store.reserve(&req));
-        assert_eq!(store.available(&Global), 4);
+        assert_eq!(store.usage(&Global).unwrap().available(), 4);
         // Drop the transport future after the store commits, before delivery.
         {
             let mut rpc = std::pin::pin!(async {
@@ -60,7 +60,7 @@ fn lost_replies_do_not_repeat_debits_extend_leases_or_refund_twice() {
                 remaining: Duration::from_millis(1250)
             }
         );
-        assert_eq!(store.available(&Global), 2);
+        assert_eq!(store.usage(&Global).unwrap().available(), 2);
         {
             let mut rpc = std::pin::pin!(async {
                 assert_eq!(store.settle(&req, &usage).await.unwrap(), Outcome::Settled);
@@ -69,8 +69,8 @@ fn lost_replies_do_not_repeat_debits_extend_leases_or_refund_twice() {
             assert!(poll!(&mut rpc).is_pending());
         }
         assert_eq!(store.settle(&req, &usage).await.unwrap(), Outcome::Settled);
-        assert_eq!(store.available(&Global), 3);
-        assert_eq!(store.available(&Tenant(1)), 1);
+        assert_eq!(store.usage(&Global).unwrap().available(), 3);
+        assert_eq!(store.usage(&Tenant(1)).unwrap().available(), 1);
         assert!(matches!(
             store.settle(&req, &req.amounts).await,
             Err(Error::Conflict)
@@ -101,17 +101,17 @@ fn expiry_is_final_before_cleanup_and_refill_excludes_outstanding_holds() {
             Status::Closed(Outcome::Expired)
         );
         assert_eq!(store.settle(&a, &skipped).await.unwrap(), Outcome::Expired);
-        assert_eq!(store.available(&Global), 0);
+        assert_eq!(store.usage(&Global).unwrap().available(), 0);
         assert_eq!(store.sweep(ONE).await.unwrap(), 1);
-        assert_eq!(store.available(&Global), 0);
+        assert_eq!(store.usage(&Global).unwrap().available(), 0);
         store.advance(Duration::from_secs(5)).unwrap();
-        assert_eq!(store.available(&Global), 2);
+        assert_eq!(store.usage(&Global).unwrap().available(), 2);
         assert_eq!(store.sweep(ONE).await.unwrap(), 1);
         assert_eq!(store.sweep(ONE).await.unwrap(), 0);
         assert_eq!(store.settle(&a, &skipped).await.unwrap(), Outcome::Expired);
-        assert_eq!(store.available(&Global), 2);
+        assert_eq!(store.usage(&Global).unwrap().available(), 2);
         store.advance(Duration::from_secs(2)).unwrap();
-        assert_eq!(store.available(&Global), 4);
+        assert_eq!(store.usage(&Global).unwrap().available(), 4);
         assert_eq!(
             store.reserve(&b).await.unwrap(),
             Status::Closed(Outcome::Expired)
@@ -157,8 +157,8 @@ fn invalid_requests_and_reports_cannot_change_existing_charges() {
                 store.settle(&req, &bad).await,
                 Err(Error::InvalidUsage)
             ));
-            assert_eq!(store.available(&Global), 2);
-            assert_eq!(store.available(&Tenant(1)), 0);
+            assert_eq!(store.usage(&Global).unwrap().available(), 2);
+            assert_eq!(store.usage(&Tenant(1)).unwrap().available(), 0);
         }
         assert_eq!(
             store.settle(&req, &req.amounts).await.unwrap(),
@@ -195,7 +195,7 @@ fn concurrent_competitors_debit_all_payers_or_none() {
             recovery: Recovery::WaitForCapacity
         })
     ));
-    assert_eq!(store.available(&Global), 2);
+    assert_eq!(store.usage(&Global).unwrap().available(), 2);
     let skip = BTreeMap::from([(Global, 0), (Tenant(1), 0)]);
     assert_eq!(
         block_on(store.settle(&winner, &skip)).unwrap(),
@@ -242,14 +242,25 @@ fn owned_leases_settle_once_and_charge_in_full_on_invalid_or_missing_usage() {
             assert_eq!(block_on(report.send()).unwrap(), Outcome::Settled);
         }))
         .unwrap();
-        assert_eq!(store.available(&Global), 2);
+        assert_eq!(store.usage(&Global).unwrap().available(), 2);
         if let Some(amount) = usage {
-            lease.settle(|key, _| if *key == Global { amount } else { 0 });
+            let result = lease.settle(|key, _| if *key == Global { amount } else { 0 });
+            assert_eq!(
+                result,
+                if amount > 2 {
+                    Err(Error::InvalidUsage)
+                } else {
+                    Ok(())
+                }
+            );
         } else {
             drop(lease);
         }
-        assert_eq!(store.available(&Global), 4 - spent);
-        assert_eq!(store.available(&Tenant(1)), u64::from(spent != 2));
+        assert_eq!(store.usage(&Global).unwrap().available(), 4 - spent);
+        assert_eq!(
+            store.usage(&Tenant(1)).unwrap().available(),
+            u64::from(spent != 2)
+        );
         assert!(matches!(
             block_on(Lease::acquire(store, terms, |_| panic!("reopened"))),
             Err(ReserveError::Failed(Error::Closed))
@@ -360,8 +371,12 @@ fn cancellation_at_each_worker_boundary_charges_only_committed_work() {
             4 => (3, 1),
             _ => (4, 1),
         };
-        let balances =
-            |store: &MemoryStore<Key>| (store.available(&Global), store.available(&Tenant(1)));
+        let balances = |store: &MemoryStore<Key>| {
+            (
+                store.usage(&Global).unwrap().available(),
+                store.usage(&Tenant(1)).unwrap().available(),
+            )
+        };
         assert_eq!(balances(&local), expected);
         if stop == 1 {
             remote.advance(Duration::from_secs(2)).unwrap();
@@ -390,8 +405,8 @@ fn concurrent_dispatch_is_atomic_and_invalid_completion_keeps_both_charges() {
     hold.dispatch([1, 0]).unwrap().finish([0, 0]).unwrap();
     assert!(hold.dispatch([0, 1]).is_err());
     drop(hold);
-    assert_eq!(store.available(&Global), 3);
-    assert_eq!(store.available(&Tenant(1)), 0);
+    assert_eq!(store.usage(&Global).unwrap().available(), 3);
+    assert_eq!(store.usage(&Tenant(1)).unwrap().available(), 0);
 }
 
 #[test]
@@ -399,8 +414,8 @@ fn binding_validates_limits_and_margin_and_preserves_fixed_charges() {
     for (limits, margin) in [([1, 1], Duration::ZERO), ([2, 1], Duration::from_secs(3))] {
         let store = Arc::new(MemoryStore::default());
         assert!(Reservation::new(block_on(acquire(&store)), limits, margin, METERED).is_err());
-        assert_eq!(store.available(&Global), 4);
-        assert_eq!(store.available(&Tenant(1)), 1);
+        assert_eq!(store.usage(&Global).unwrap().available(), 4);
+        assert_eq!(store.usage(&Tenant(1)).unwrap().available(), 1);
     }
     let store = Arc::new(MemoryStore::default());
     let hold = Reservation::new(
@@ -414,8 +429,8 @@ fn binding_validates_limits_and_margin_and_preserves_fixed_charges() {
     )
     .unwrap();
     drop(hold);
-    assert_eq!(store.available(&Global), 4);
-    assert_eq!(store.available(&Tenant(1)), 0);
+    assert_eq!(store.usage(&Global).unwrap().available(), 4);
+    assert_eq!(store.usage(&Tenant(1)).unwrap().available(), 0);
 }
 
 #[test]
@@ -446,26 +461,32 @@ fn queued_report_replay_cannot_refund_twice_or_reverse_expiry() {
         assert_eq!(block_on(report.send()).unwrap(), outcome);
         store.sweep_now(ONE).unwrap();
         assert_eq!(block_on(report.send()).unwrap(), outcome);
-        assert_eq!(store.available(&Global), if expired { 2 } else { 3 });
-        assert_eq!(store.available(&Tenant(1)), u64::from(!expired));
+        assert_eq!(
+            store.usage(&Global).unwrap().available(),
+            if expired { 2 } else { 3 }
+        );
+        assert_eq!(
+            store.usage(&Tenant(1)).unwrap().available(),
+            u64::from(!expired)
+        );
     }
 }
 
 #[test]
 fn reserve_one_shares_capacity_with_multi_bucket_reservations() {
     let client = calcugator::MemoryClient::manual(METERED);
-    let hold = block_on(client.reserve_one(Global, [3])).unwrap();
-    assert_eq!(client.available(&Global), 1);
+    let hold = block_on(client.reserve_one(Global, 3)).unwrap();
+    assert_eq!(client.usage(&Global).unwrap().available(), 1);
     let Err(denial) = block_on(client.reserve(request(1, 1).amounts, [2, 1])) else {
         panic!("overcommitted global bucket")
     };
     assert_eq!(denial.recovery(), Some(Recovery::WaitForCapacity));
-    assert_eq!(client.available(&Tenant(1)), 1);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 1);
     hold.dispatch([2]).unwrap();
     drop(hold);
-    assert_eq!(client.available(&Global), 2);
+    assert_eq!(client.usage(&Global).unwrap().available(), 2);
     drop(block_on(client.reserve(request(1, 1).amounts, [2, 1])).unwrap());
-    assert_eq!(client.available(&Global), 2);
+    assert_eq!(client.usage(&Global).unwrap().available(), 2);
 }
 
 #[test]
@@ -477,14 +498,14 @@ fn client_issues_independent_holds_for_identical_calls_and_preserves_denials() {
         panic!("duplicate dispatch right")
     };
     assert_eq!(denial.recovery(), Some(Recovery::WaitForCapacity));
-    assert_eq!(client.available(&Global), 2);
+    assert_eq!(client.usage(&Global).unwrap().available(), 2);
     first.dispatch([2, 1]).unwrap().finish([1, 1]).unwrap();
     drop(first);
-    assert_eq!(client.available(&Global), 3);
+    assert_eq!(client.usage(&Global).unwrap().available(), 3);
     assert!(reserve().is_err());
     client.advance(Duration::from_secs(1)).unwrap();
     drop(reserve().unwrap());
-    assert_eq!(client.available(&Global), 4);
+    assert_eq!(client.usage(&Global).unwrap().available(), 4);
 }
 
 #[test]
@@ -499,11 +520,11 @@ fn client_cancellation_keeps_in_flight_work_and_returns_unused_capacity() {
             ticket.finish([0, 0]).unwrap();
         });
         assert!(poll!(&mut worker).is_pending());
-        assert_eq!(client.available(&Global), 2);
+        assert_eq!(client.usage(&Global).unwrap().available(), 2);
         drop(worker);
     });
-    assert_eq!(client.available(&Global), 3);
-    assert_eq!(client.available(&Tenant(1)), 0);
+    assert_eq!(client.usage(&Global).unwrap().available(), 3);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 0);
 }
 
 #[test]
@@ -512,13 +533,13 @@ fn local_expiry_at_the_deadline_cannot_refund_or_close_a_later_hold() {
     let acquire = || block_on(client.reserve(request(1, 1).amounts, [2, 1])).unwrap();
     let old = acquire();
     client.advance(Duration::from_secs(60)).unwrap();
-    assert_eq!(client.available(&Tenant(1)), 0);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 0);
     client.advance(Duration::from_secs(1)).unwrap();
     let new = acquire();
     drop(old);
-    assert_eq!(client.available(&Tenant(1)), 0);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 0);
     drop(new);
-    assert_eq!(client.available(&Tenant(1)), 1);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 1);
 }
 
 #[test]
@@ -529,14 +550,14 @@ fn same_deadline_local_holds_settle_independently_in_reverse_order() {
     let second = acquire(2);
     first.dispatch([2, 1]).unwrap();
     second.dispatch([2, 1]).unwrap().finish([1, 0]).unwrap();
-    assert_eq!(client.available(&Global), 0);
+    assert_eq!(client.usage(&Global).unwrap().available(), 0);
     drop(second);
-    assert_eq!(client.available(&Global), 1);
-    assert_eq!(client.available(&Tenant(1)), 0);
-    assert_eq!(client.available(&Tenant(2)), 1);
+    assert_eq!(client.usage(&Global).unwrap().available(), 1);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 0);
+    assert_eq!(client.usage(&Tenant(2)).unwrap().available(), 1);
     drop(first);
-    assert_eq!(client.available(&Global), 1);
-    assert_eq!(client.available(&Tenant(1)), 0);
+    assert_eq!(client.usage(&Global).unwrap().available(), 1);
+    assert_eq!(client.usage(&Tenant(1)).unwrap().available(), 0);
 }
 
 #[test]
@@ -554,15 +575,15 @@ fn concurrent_local_admission_debits_the_global_bucket_once_per_winner() {
             .filter_map(|task| task.join().unwrap().ok())
             .collect();
         assert_eq!(held.len(), 2);
-        assert_eq!(client.available(&Global), 0);
+        assert_eq!(client.usage(&Global).unwrap().available(), 0);
         assert_eq!(
             (0..8)
-                .filter(|&t| client.available(&Tenant(t)) == 0)
+                .filter(|&t| client.usage(&Tenant(t)).unwrap().available() == 0)
                 .count(),
             2
         );
     });
-    assert_eq!(client.available(&Global), 4);
+    assert_eq!(client.usage(&Global).unwrap().available(), 4);
 }
 
 #[tokio::test]
@@ -595,7 +616,7 @@ async fn long_lease_extends_only_its_original_receipt() {
     ));
     let usage = BTreeMap::from([(Global, 0), (Tenant(1), 0)]);
     assert_eq!(store.settle(&req, &usage).await.unwrap(), Outcome::Settled);
-    assert_eq!(store.available(&Global), 4);
+    assert_eq!(store.usage(&Global).unwrap().available(), 4);
     assert_eq!(store.sweep(ONE).await.unwrap(), 0);
     assert_eq!(
         store.reserve(&req).await.unwrap(),
@@ -625,16 +646,16 @@ async fn custom_client_ttl_drives_both_dispatch_and_sweep() {
     let client = MemoryClient::manual(METERED)
         .with_lease_ttl(Duration::from_mins(3))
         .unwrap();
-    let hold = client.reserve_one(Global, [4]).await.unwrap();
+    let hold = client.reserve_one(Global, 4).await.unwrap();
     client.advance(Duration::from_mins(2)).unwrap();
     hold.dispatch([1]).unwrap().finish([0]).unwrap();
-    assert_eq!(client.available(&Global), 0);
+    assert_eq!(client.usage(&Global).unwrap().available(), 0);
     client.advance(Duration::from_mins(1)).unwrap();
     assert!(hold.dispatch([1]).is_err());
     drop(hold);
-    assert_eq!(client.available(&Global), 0);
+    assert_eq!(client.usage(&Global).unwrap().available(), 0);
     client.advance(Duration::from_secs(1)).unwrap();
-    assert_eq!(client.available(&Global), 1);
+    assert_eq!(client.usage(&Global).unwrap().available(), 1);
 }
 
 #[test]
@@ -673,16 +694,16 @@ async fn telemetry_backpressure_and_disconnection_do_not_change_accounting() {
     let (telemetry, events) = calcugator::Telemetry::channel(ONE);
     let client =
         calcugator::MemoryClient::manual(|_| Charge::Meter(0)).with_telemetry(telemetry.clone());
-    let hold = client.reserve_one(Global, [4]).await.unwrap();
+    let hold = client.reserve_one(Global, 4).await.unwrap();
     hold.dispatch([4]).unwrap().finish([1]).unwrap();
     drop(hold);
-    assert_eq!(client.available(&Global), 3);
+    assert_eq!(client.usage(&Global).unwrap().available(), 3);
     assert!(telemetry.dropped() > 0);
     let dropped = telemetry.dropped();
     drop(events);
-    let hold = client.reserve_one(Global, [3]).await.unwrap();
+    let hold = client.reserve_one(Global, 3).await.unwrap();
     drop(hold);
-    assert_eq!(client.available(&Global), 3);
+    assert_eq!(client.usage(&Global).unwrap().available(), 3);
     assert!(telemetry.dropped() > dropped);
 }
 
@@ -690,8 +711,8 @@ async fn telemetry_backpressure_and_disconnection_do_not_change_accounting() {
 async fn local_expiry_and_denial_omit_identifiers() {
     let (telemetry, events) = calcugator::Telemetry::channel(32.try_into().unwrap());
     let client = calcugator::MemoryClient::manual(|_| Charge::Meter(0)).with_telemetry(telemetry);
-    let hold = client.reserve_one(Tenant(173), [1]).await.unwrap();
-    assert!(client.reserve_one(Tenant(173), [1]).await.is_err());
+    let hold = client.reserve_one(Tenant(173), 1).await.unwrap();
+    assert!(client.reserve_one(Tenant(173), 1).await.is_err());
     client.advance(Duration::from_secs(60)).unwrap();
     drop(hold);
     let observed: Vec<_> = events.try_iter().collect();
@@ -700,4 +721,71 @@ async fn local_expiry_and_denial_omit_identifiers() {
     assert_eq!(denial.policy, Some("token"));
     assert_eq!(denial.reason, Some("wait_for_capacity"));
     assert!(!format!("{denial:?}").contains("Tenant"));
+}
+
+#[tokio::test]
+async fn manual_store_expiry_revokes_dispatch_before_slot_reuse() {
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    struct Slot;
+    impl Bucket for Slot {
+        fn policy(&self) -> calcugator::Policy {
+            calcugator::Policy::Concurrent { capacity: 1 }
+        }
+    }
+    let store = Arc::new(MemoryStore::default());
+    let terms = |nonce| Request {
+        id: store.issue(nonce).unwrap(),
+        ttl: Duration::from_secs(30),
+        amounts: BTreeMap::from([(Slot, 1)]),
+        configs: BTreeMap::new(),
+    };
+    let lease = Lease::acquire(store.clone(), terms(1), |report| {
+        assert_eq!(report.send_now(), Ok(Outcome::Expired));
+    })
+    .await
+    .unwrap();
+    store.advance(Duration::from_secs(10)).unwrap();
+    assert_eq!(lease.remaining(), Duration::from_secs(20));
+    let hold = Reservation::new(lease, [1], Duration::ZERO, |_| Charge::Meter(0)).unwrap();
+    store.advance(Duration::from_secs(20)).unwrap();
+    assert!(matches!(hold.dispatch([1]), Err(Error::Closed)));
+    assert_eq!(store.sweep_now(ONE).unwrap(), 1);
+    assert!(matches!(
+        store.reserve(&terms(2)).await,
+        Ok(Status::Open { .. })
+    ));
+    assert!(matches!(hold.dispatch([1]), Err(Error::Closed)));
+}
+
+#[tokio::test]
+async fn refunded_dispatch_still_ends_admission() {
+    let a = Arc::new(MemoryStore::default());
+    let b = Arc::new(MemoryStore::default());
+    let mut hold = Reservation::new(acquire(&a).await, [2, 1], Duration::ZERO, METERED).unwrap();
+    hold.dispatch([2, 1]).unwrap().finish([0, 0]).unwrap();
+    assert_eq!(
+        hold.attach(acquire(&b).await),
+        Err(Error::AlreadyDispatched)
+    );
+    assert_eq!(b.usage(&Global).unwrap().available(), 4);
+    hold.dispatch([2, 1]).unwrap().finish([2, 1]).unwrap();
+}
+
+#[tokio::test]
+async fn malformed_reservations_fail_before_acquisition() {
+    let (sink, events) = calcugator::Telemetry::channel(16.try_into().unwrap());
+    let client = calcugator::MemoryClient::manual(METERED).with_telemetry(sink);
+    assert!(matches!(
+        client.reserve(BTreeMap::new(), [1]).await,
+        Err(ReserveError::Failed(Error::InvalidBucket))
+    ));
+    assert!(matches!(
+        client.reserve_one(Tenant(1), 1).await,
+        Err(ReserveError::Failed(Error::InvalidMapping))
+    ));
+    assert!(matches!(
+        client.reserve(request(1, 1).amounts, [1, 1]).await,
+        Err(ReserveError::Failed(Error::InvalidMapping))
+    ));
+    assert_eq!(events.try_iter().count(), 0);
 }

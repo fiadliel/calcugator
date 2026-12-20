@@ -26,12 +26,12 @@ pub trait QuotaClient<K: Bucket>: Send + Sync {
     fn reserve_one(
         &self,
         key: K,
-        limit: [u64; 1],
+        limit: u64,
     ) -> impl Future<Output = Result<Reservation<K, 1>, ReserveError<K>>> + Send {
-        self.reserve(BTreeMap::from([(key, limit[0])]), limit)
+        self.reserve(BTreeMap::from([(key, limit)]), [limit])
     }
 
-    /// Reserve all static payers atomically. Metered amounts must match their limits.
+    /// Reserve one or more static payers atomically. Metered amounts must match their limits.
     fn reserve<const N: usize>(
         &self,
         amounts: BTreeMap<K, u64>,
@@ -274,14 +274,6 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         local.buckets.usage(key)
     }
 
-    /// Free units at the last clock update. Returns zero on store failure.
-    #[must_use]
-    pub fn available(&self, key: &K) -> u64 {
-        self.local
-            .lock()
-            .map_or(0, |local| local.buckets.available(key))
-    }
-
     /// Reserve one bucket with the same amount as the sole resource limit.
     /// Map the bucket to `Charge::Meter(0)` to refund unused units, or
     /// `Charge::Fixed` to report the full amount.
@@ -291,9 +283,9 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
     pub async fn reserve_one(
         &self,
         key: K,
-        limit: [u64; 1],
+        limit: u64,
     ) -> Result<Reservation<K, 1>, ReserveError<K>> {
-        self.reserve(BTreeMap::from([(key, limit[0])]), limit).await
+        self.reserve(BTreeMap::from([(key, limit)]), [limit]).await
     }
 
     /// Reserve all payers together. Metered amounts must match their limits.
@@ -330,6 +322,7 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         if let Some(key) = crate::leases::extra_config(&amounts, &configs) {
             return Err(ReserveError::denied(key, crate::Recovery::RefreshPlan));
         }
+        let charges = Reservation::charges(&amounts, &configs, limits, self.charge)?;
         let started = Instant::now();
         let deadline = started.checked_add(self.ttl).ok_or(Error::Internal)?;
         let local = self.local.clone();
@@ -361,7 +354,7 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
             }
         });
         lease.configs = configs;
-        Reservation::new(lease, limits, MARGIN, self.charge).map_err(Into::into)
+        Reservation::bind(lease, limits, MARGIN, self.charge, Ok(charges)).map_err(Into::into)
     }
 }
 

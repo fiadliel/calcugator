@@ -38,7 +38,7 @@ impl Bucket for Tenant {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = MemoryClient::new(|_| Charge::Meter(0));
-    let hold = futures::executor::block_on(client.reserve_one(Tenant(7), [5]))?;
+    let hold = futures::executor::block_on(client.reserve_one(Tenant(7), 5))?;
     let call = hold.dispatch([5])?;
     // The provider confirms that the call used only 3 credits.
     call.finish([3])?;

@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (telemetry, events) = Telemetry::channel(NonZeroUsize::new(64).unwrap());
     let client = MemoryClient::new(|_| Charge::Meter(0))
         .with_telemetry(telemetry.clone());
-    let hold = futures::executor::block_on(client.reserve_one(Credits, [5]))?;
+    let hold = futures::executor::block_on(client.reserve_one(Credits, 5))?;
     hold.dispatch([5])?.finish([3])?;
     drop(hold);
 

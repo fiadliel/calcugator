@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     assert_eq!(denial.payer(), Some(&Provider));
     assert_eq!(denial.recovery(), Some(Recovery::WaitForCapacity));
-    assert_eq!(client.available(&Daily(7)), 15);
+    assert_eq!(client.usage(&Daily(7))?.available(), 15);
 
     let call = hold.dispatch([5])?;
     call.finish([3])?;

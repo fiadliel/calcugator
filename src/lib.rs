@@ -269,8 +269,8 @@ impl Capabilities {
     /// Check a policy before creating a client or publishing a plan.
     ///
     /// # Errors
-    /// Returns [`leases::Error::InvalidBucket`] for unsupported sizes or precision.
-    pub fn validate(self, policy: Policy) -> std::result::Result<(), leases::Error> {
+    /// Returns [`Error::InvalidBucket`] for unsupported sizes or precision.
+    pub fn validate(self, policy: Policy) -> std::result::Result<(), Error> {
         let supported = match policy {
             // Redis cjson round-trips 14 significant digits.
             Policy::Grant {
@@ -297,7 +297,7 @@ impl Capabilities {
         if supported && policy.capacity() <= self.max_units {
             Ok(())
         } else {
-            Err(leases::Error::InvalidBucket)
+            Err(Error::InvalidBucket)
         }
     }
 }
@@ -308,36 +308,33 @@ pub trait QuotaAdmin<K>: Send + Sync {
     const CAPABILITIES: Capabilities;
     /// Activate a [grant](Policy::Grant) before its deadline. Duplicate
     /// creation leaves an active grant and its published plan untouched.
-    fn create_grant(
-        &self,
-        key: K,
-    ) -> impl Future<Output = std::result::Result<(), leases::Error>> + Send;
+    fn create_grant(&self, key: K) -> impl Future<Output = std::result::Result<(), Error>> + Send;
     /// Publish an immutable plan for one key. An identical retry is safe.
     fn publish(
         &self,
         key: K,
         plan: BucketConfig,
-    ) -> impl Future<Output = std::result::Result<(), leases::Error>> + Send;
+    ) -> impl Future<Output = std::result::Result<(), Error>> + Send;
     /// Permanently block new reservations and plan updates for this allowance.
     /// Existing leases can still settle or expire. Repeated closure is safe.
     fn close_allowance(
         &self,
         key: K,
-    ) -> impl Future<Output = std::result::Result<(), leases::Error>> + Send;
+    ) -> impl Future<Output = std::result::Result<(), Error>> + Send;
     /// Remove a closed allowance's balance and plan. Grants also lose their
     /// marker once creation expires. Ordinary allowances retain it.
     /// Returns false while creation, debits or receipts remain possible. Rejects active keys.
     fn retire_allowance(
         &self,
         key: &K,
-    ) -> impl Future<Output = std::result::Result<bool, leases::Error>> + Send;
+    ) -> impl Future<Output = std::result::Result<bool, Error>> + Send;
 }
 
 impl<K: Bucket + Send + Sync> QuotaAdmin<K> for MemoryStore<K> {
     const CAPABILITIES: Capabilities = Capabilities::MEMORY;
 
     #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
-    async fn create_grant(&self, key: K) -> std::result::Result<(), leases::Error> {
+    async fn create_grant(&self, key: K) -> std::result::Result<(), Error> {
         self.create_grant(key)
     }
 
@@ -345,16 +342,16 @@ impl<K: Bucket + Send + Sync> QuotaAdmin<K> for MemoryStore<K> {
         clippy::unused_async_trait_impl,
         reason = "Publish on first poll like Redis"
     )]
-    async fn publish(&self, key: K, plan: BucketConfig) -> std::result::Result<(), leases::Error> {
+    async fn publish(&self, key: K, plan: BucketConfig) -> std::result::Result<(), Error> {
         self.publish(key, plan)
     }
     #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
-    async fn close_allowance(&self, key: K) -> std::result::Result<(), leases::Error> {
+    async fn close_allowance(&self, key: K) -> std::result::Result<(), Error> {
         self.close_allowance(key)
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
-    async fn retire_allowance(&self, key: &K) -> std::result::Result<bool, leases::Error> {
+    async fn retire_allowance(&self, key: &K) -> std::result::Result<bool, Error> {
         self.retire_allowance(key)
     }
 }
@@ -643,20 +640,13 @@ impl<K: Bucket> Buckets<K> {
         self.advance_to(now + Duration::from_secs(seconds), 0)
     }
 
-    /// Free units at the moment of inspection. A poisoned store reports zero.
-    #[must_use]
-    pub fn available(&self, scope: &K) -> u64 {
-        self.usage(scope).map_or(0, Usage::available)
-    }
-
     fn usage(&self, key: &K) -> Result<Usage, Error> {
         Ok(self.0.lock().map_err(|_| Error::Unavailable)?.usage(key))
     }
 }
 
 impl<K: Bucket> Buckets<K> {
-    fn create_grant(&self, key: K) -> std::result::Result<(), leases::Error> {
-        use leases::Error;
+    fn create_grant(&self, key: K) -> std::result::Result<(), Error> {
         let Policy::Grant {
             create_before_ms, ..
         } = key.policy()
@@ -675,8 +665,8 @@ impl<K: Bucket> Buckets<K> {
         Ok(())
     }
 
-    fn close_allowance(&self, key: K) -> std::result::Result<(), leases::Error> {
-        let mut ledger = self.0.lock().map_err(|_| leases::Error::Unavailable)?;
+    fn close_allowance(&self, key: K) -> std::result::Result<(), Error> {
+        let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
         match key.policy() {
             Policy::Grant {
                 create_before_ms, ..
@@ -690,20 +680,20 @@ impl<K: Bucket> Buckets<K> {
                 ledger.grant_cleanup.insert((create_before_ms, key.clone()));
             }
             Policy::Allowance { .. } => {}
-            _ => return Err(leases::Error::InvalidBucket),
+            _ => return Err(Error::InvalidBucket),
         }
         ledger.closed.insert(key);
         Ok(())
     }
 
-    fn retire_allowance(&self, key: &K, pending: bool) -> std::result::Result<bool, leases::Error> {
-        let mut ledger = self.0.lock().map_err(|_| leases::Error::Unavailable)?;
+    fn retire_allowance(&self, key: &K, pending: bool) -> std::result::Result<bool, Error> {
+        let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
         if let Policy::Grant {
             create_before_ms, ..
         } = key.policy()
         {
             if ledger.grants.contains(key) {
-                return Err(leases::Error::InvalidBucket);
+                return Err(Error::InvalidBucket);
             }
             if pending
                 || ledger.now < Duration::from_millis(create_before_ms)
@@ -718,7 +708,7 @@ impl<K: Bucket> Buckets<K> {
             return Ok(true);
         }
         if !ledger.closed.contains(key) {
-            return Err(leases::Error::InvalidBucket);
+            return Err(Error::InvalidBucket);
         }
         if pending || ledger.balances.get(key).is_some_and(|b| b.held != 0) {
             return Ok(false);
@@ -728,8 +718,7 @@ impl<K: Bucket> Buckets<K> {
         Ok(true)
     }
 
-    fn publish(&self, key: K, config: BucketConfig) -> std::result::Result<(), leases::Error> {
-        use leases::Error;
+    fn publish(&self, key: K, config: BucketConfig) -> std::result::Result<(), Error> {
         let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
         let default = key.policy();
         if default.grant_deadline() != config.policy.grant_deadline() {
@@ -768,9 +757,9 @@ impl<K: Bucket> Buckets<K> {
     #[cfg(test)]
     fn reserve(
         self: &Arc<Self>,
-        amounts: BTreeMap<K, u64>,
+        amounts: &BTreeMap<K, u64>,
     ) -> Result<MemoryHold<K>, ReserveError<K>> {
-        self.reserve_configured(Self::prepare(&amounts), &BTreeMap::new())
+        self.reserve_configured(Self::prepare(amounts), &BTreeMap::new())
     }
 
     // Build the hold directly from the request. Only the immutable defaults
@@ -992,7 +981,7 @@ mod tests {
         let store = Buckets::new();
         let key = Account("session".into());
         store.create_grant(key.clone()).unwrap();
-        let hold = store.reserve(BTreeMap::from([(key.clone(), 2)])).unwrap();
+        let hold = store.reserve(&BTreeMap::from([(key.clone(), 2)])).unwrap();
         store.close_allowance(key.clone()).unwrap();
         store.advance_to(Duration::from_millis(100), 1).unwrap();
         assert!(store.0.lock().unwrap().closed.contains(&key));
@@ -1013,20 +1002,20 @@ mod tests {
         let keys = (0..100)
             .map(|id| (Account(format!("{id:02}")), 2))
             .collect();
-        drop(store.reserve(keys).unwrap());
+        drop(store.reserve(&keys).unwrap());
         store.refill(1).unwrap();
         // The last entry is past its refill time but still queued.
         let key = Account("99".into());
         assert!(store.0.lock().unwrap().balances.contains_key(&key));
-        assert_eq!(store.available(&key), 10);
-        let hold = store.reserve(BTreeMap::from([(key.clone(), 10)])).unwrap();
+        assert_eq!(store.usage(&key).unwrap().available(), 10);
+        let hold = store.reserve(&BTreeMap::from([(key.clone(), 10)])).unwrap();
         store.refill(1).unwrap();
         assert!(store.0.lock().unwrap().cleanup.is_empty());
-        assert_eq!(store.available(&key), 0);
+        assert_eq!(store.usage(&key).unwrap().available(), 0);
         hold.settle(|_, _| 3);
-        assert_eq!(store.available(&key), 7);
+        assert_eq!(store.usage(&key).unwrap().available(), 7);
         store.refill(1).unwrap();
-        assert_eq!(store.available(&key), 9);
+        assert_eq!(store.usage(&key).unwrap().available(), 9);
         store.refill(1).unwrap();
         assert!(store.0.lock().unwrap().balances.is_empty());
     }
@@ -1036,54 +1025,54 @@ mod tests {
         let store = Buckets::new();
         let a = Account("a".into());
         let b = Account("fixed".into());
-        let held = store.reserve(charges(7, 6)).unwrap();
+        let held = store.reserve(&charges(7, 6)).unwrap();
         store.refill(u64::MAX - 1).unwrap();
-        assert_eq!(store.available(&a), 3);
-        assert!(store.reserve(charges(3, 5)).is_err());
-        assert_eq!(store.available(&a), 3);
+        assert_eq!(store.usage(&a).unwrap().available(), 3);
+        assert!(store.reserve(&charges(3, 5)).is_err());
+        assert_eq!(store.usage(&a).unwrap().available(), 3);
         held.settle(|key, max| if *key == a { 2 } else { max });
-        assert_eq!(store.available(&a), 8);
-        assert_eq!(store.available(&b), 4);
+        assert_eq!(store.usage(&a).unwrap().available(), 8);
+        assert_eq!(store.usage(&b).unwrap().available(), 4);
         store.refill(1).unwrap();
-        assert_eq!(store.available(&a), 10);
-        assert!(store.reserve(charges(0, 5)).is_err());
-        assert_eq!(store.available(&b), 4);
+        assert_eq!(store.usage(&a).unwrap().available(), 10);
+        assert!(store.reserve(&charges(0, 5)).is_err());
+        assert_eq!(store.usage(&b).unwrap().available(), 4);
     }
 
     #[test]
     fn invalid_or_missing_reports_charge_in_full_and_release_capacity() {
         let store = Buckets::new();
         let a = Account("a".into());
-        let held = store.reserve(charges(7, 6)).unwrap();
+        let held = store.reserve(&charges(7, 6)).unwrap();
         held.settle(|key, max| if *key == a { 0 } else { max + 1 });
-        assert_eq!(store.available(&a), 3);
-        drop(store.reserve(charges(3, 0)).unwrap());
-        assert_eq!(store.available(&a), 0);
+        assert_eq!(store.usage(&a).unwrap().available(), 3);
+        drop(store.reserve(&charges(3, 0)).unwrap());
+        assert_eq!(store.usage(&a).unwrap().available(), 0);
         store.refill(5).unwrap();
-        assert_eq!(store.available(&a), 10);
+        assert_eq!(store.usage(&a).unwrap().available(), 10);
     }
 
     #[test]
     fn unwind_during_settlement_keeps_debit_without_poisoning_store() {
         let store = Buckets::new();
-        let held = store.reserve(charges(4, 0)).unwrap();
+        let held = store.reserve(&charges(4, 0)).unwrap();
         assert!(std::panic::catch_unwind(|| held.settle(|_, _| panic!("missing usage"))).is_err());
-        assert_eq!(store.available(&Account("a".into())), 6);
+        assert_eq!(store.usage(&Account("a".into())).unwrap().available(), 6);
         store.refill(2).unwrap();
-        assert_eq!(store.available(&Account("a".into())), 10);
+        assert_eq!(store.usage(&Account("a".into())).unwrap().available(), 10);
     }
 
     #[test]
     fn poisoned_store_reports_internal_failure() {
         let store = Buckets::new();
-        let held = store.reserve(charges(1, 0)).unwrap();
+        let held = store.reserve(&charges(1, 0)).unwrap();
         let panic = std::panic::catch_unwind(|| {
             let _guard = store.0.lock().unwrap();
             panic!("simulate failed bookkeeping");
         });
         assert!(panic.is_err());
         drop(held);
-        let Err(error) = store.reserve(charges(1, 0)) else {
+        let Err(error) = store.reserve(&charges(1, 0)) else {
             panic!("poisoned store admitted a request");
         };
         assert!(matches!(error, ReserveError::Failed(Error::Internal)));

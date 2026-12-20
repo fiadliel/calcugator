@@ -1,8 +1,8 @@
 //! Plan changes must preserve previous debits, holds and receipts.
 use calcugator::{
-    Bucket, BucketConfig, Charge, MemoryClient, MemoryStore, Policy, Precision, QuotaStore,
+    Bucket, BucketConfig, Charge, Error, MemoryClient, MemoryStore, Policy, Precision, QuotaStore,
     Recovery, ReserveError,
-    leases::{Error, Outcome, Request, Status},
+    leases::{Outcome, Request, Status},
 };
 use std::{collections::BTreeMap, time::Duration};
 
@@ -61,7 +61,7 @@ async fn zero_amounts_still_check_revisions_and_closure_before_debit() {
             panic!("ignored a zero-unit payer");
         };
         assert_eq!(error.recovery(), Some(expected));
-        assert_eq!(client.available(&Tokens), 8);
+        assert_eq!(client.usage(&Tokens).unwrap().available(), 8);
         if expected == Recovery::RefreshPlan {
             client.close_allowance(Credits).unwrap();
         }
@@ -71,7 +71,7 @@ async fn zero_amounts_still_check_revisions_and_closure_before_debit() {
 #[tokio::test]
 async fn downgrade_preserves_debt_and_the_original_charge_mapping() {
     let client = MemoryClient::manual(|_| Charge::Fixed);
-    drop(client.reserve_one(Credits, [3]).await.unwrap());
+    drop(client.reserve_one(Credits, 3).await.unwrap());
     let first = plan(1, Credits.policy());
     client.publish(Credits, first).unwrap();
     let amounts = BTreeMap::from([(Credits, 2)]);
@@ -94,30 +94,30 @@ async fn downgrade_preserves_debt_and_the_original_charge_mapping() {
         }
     );
     assert_eq!(snapshot.available(), 0);
-    assert_eq!(client.available(&Credits), 0);
+    assert_eq!(client.usage(&Credits).unwrap().available(), 0);
     hold.dispatch([2]).unwrap().finish([1]).unwrap();
     drop(hold);
-    assert_eq!(client.available(&Credits), 0);
+    assert_eq!(client.usage(&Credits).unwrap().available(), 0);
     let third = BucketConfig {
         revision: 3,
         policy: Policy::Allowance { capacity: 6 },
         ..second
     };
     client.publish(Credits, third).unwrap();
-    assert_eq!(client.available(&Credits), 2);
+    assert_eq!(client.usage(&Credits).unwrap().available(), 2);
     let fixed = client
         .reserve_configured(amounts, [2], BTreeMap::from([(Credits, third)]))
         .await
         .unwrap();
     client.publish(Credits, plan(4, Credits.policy())).unwrap();
     drop(fixed);
-    assert_eq!(client.available(&Credits), 2);
+    assert_eq!(client.usage(&Credits).unwrap().available(), 2);
 }
 
 #[tokio::test]
 async fn refill_switches_at_publication_and_cleanup_keeps_the_revision() {
     let client = MemoryClient::manual(|_| Charge::Fixed);
-    drop(client.reserve_one(Tokens, [8]).await.unwrap());
+    drop(client.reserve_one(Tokens, 8).await.unwrap());
     client.advance(Duration::from_secs(2)).unwrap();
     let config = plan(7, tokens(3, 2));
     client.publish(Tokens, config).unwrap();
@@ -134,9 +134,9 @@ async fn refill_switches_at_publication_and_cleanup_keeps_the_revision() {
     };
     assert_eq!(error.recovery(), Some(Recovery::RetryAfter { seconds: 3 }));
     client.advance(Duration::from_secs(2)).unwrap();
-    assert_eq!(client.available(&Tokens), 1);
+    assert_eq!(client.usage(&Tokens).unwrap().available(), 1);
     client.advance(Duration::from_secs(1)).unwrap();
-    assert_eq!(client.available(&Tokens), 3);
+    assert_eq!(client.usage(&Tokens).unwrap().available(), 3);
     for wrong in [
         plan(6, config.policy),
         plan(7, tokens(3, 1)),
@@ -155,20 +155,20 @@ async fn refill_switches_at_publication_and_cleanup_keeps_the_revision() {
         assert_eq!(error.recovery(), Some(Recovery::RefreshPlan));
         assert!(matches!(error.payer(), Some(&Tokens)));
     }
-    assert!(client.reserve_one(Tokens, [1]).await.is_err());
-    assert_eq!(client.available(&Credits), 8);
+    assert!(client.reserve_one(Tokens, 1).await.is_err());
+    assert_eq!(client.usage(&Credits).unwrap().available(), 8);
     drop(reserve(config).await.unwrap());
-    assert_eq!(client.available(&Credits), 6);
-    assert_eq!(client.available(&Tokens), 3);
+    assert_eq!(client.usage(&Credits).unwrap().available(), 6);
+    assert_eq!(client.usage(&Tokens).unwrap().available(), 3);
 }
 
 #[tokio::test]
 async fn slower_rate_replaces_the_old_cleanup_deadline() {
     let client = MemoryClient::manual(|_| Charge::Fixed);
-    drop(client.reserve_one(Tokens, [8]).await.unwrap());
+    drop(client.reserve_one(Tokens, 8).await.unwrap());
     client.publish(Tokens, plan(1, tokens(8, 0))).unwrap();
     client.advance(Duration::from_secs(8)).unwrap();
-    assert_eq!(client.available(&Tokens), 0);
+    assert_eq!(client.usage(&Tokens).unwrap().available(), 0);
 }
 
 #[tokio::test]
@@ -195,10 +195,10 @@ async fn replay_uses_original_terms_and_expiry_releases_revised_slots() {
     ));
     store.advance(Duration::from_secs(2)).unwrap();
     assert_eq!(store.sweep_now(1.try_into().unwrap()).unwrap(), 1);
-    assert_eq!(store.available(&Slots), 1);
-    assert_eq!(store.available(&Tokens), 0);
+    assert_eq!(store.usage(&Slots).unwrap().available(), 1);
+    assert_eq!(store.usage(&Tokens).unwrap().available(), 0);
     store.advance(Duration::from_secs(2)).unwrap();
-    assert_eq!(store.available(&Tokens), 2);
+    assert_eq!(store.usage(&Tokens).unwrap().available(), 2);
     assert_eq!(
         store.reserve(&request).await.unwrap(),
         Status::Closed(Outcome::Expired)
@@ -227,7 +227,7 @@ async fn windows_keep_their_debit_history() {
             _ => unreachable!(),
         }
         client.publish(key, plan(1, policy)).unwrap();
-        assert_eq!(client.available(&key), 0);
+        assert_eq!(client.usage(&key).unwrap().available(), 0);
         assert!(matches!(
             client.publish(key, plan(2, Credits.policy())),
             Err(Error::InvalidBucket)
@@ -243,10 +243,10 @@ async fn windows_keep_their_debit_history() {
         ));
     }
     client.advance(Duration::from_secs(10)).unwrap();
-    assert_eq!(client.available(&Rolling), 2);
-    assert_eq!(client.available(&Daily), 0);
+    assert_eq!(client.usage(&Rolling).unwrap().available(), 2);
+    assert_eq!(client.usage(&Daily).unwrap().available(), 0);
     client.advance(Duration::from_hours(24)).unwrap();
-    assert_eq!(client.available(&Daily), 2);
+    assert_eq!(client.usage(&Daily).unwrap().available(), 2);
 }
 
 // Compare lazy balances to a clock that refills every tick. Each run ends
@@ -269,7 +269,7 @@ async fn plan_changes_match_eager_accounting() {
         let mut active = Vec::new();
         for _ in 0..55 {
             let free = current.policy.capacity().saturating_sub(reserved + spent);
-            assert_eq!(client.available(&Tokens), free);
+            assert_eq!(client.usage(&Tokens).unwrap().available(), free);
             match sample() % 5 {
                 0 => {
                     let Policy::TokenBucket { refill_per_sec, .. } = current.policy else {
@@ -320,7 +320,7 @@ async fn plan_changes_match_eager_accounting() {
             spent += debit;
         }
         assert_eq!(
-            client.available(&Tokens),
+            client.usage(&Tokens).unwrap().available(),
             current.policy.capacity().saturating_sub(spent)
         );
     }
@@ -329,7 +329,7 @@ async fn plan_changes_match_eager_accounting() {
 #[tokio::test]
 async fn nonrefilling_spend_dominates_a_hold_on_an_earlier_key() {
     let client = MemoryClient::manual(|_| Charge::Fixed);
-    let hold = client.reserve_one(Credits, [8]).await.unwrap();
+    let hold = client.reserve_one(Credits, 8).await.unwrap();
     let config = plan(1, tokens(8, 0));
     client.publish(Tokens, config).unwrap();
     let plans = BTreeMap::from([(Tokens, config)]);

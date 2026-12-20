@@ -266,6 +266,8 @@ class Store:
     def _apply(self, request: Request, op: str, report: str) -> Result:
         if type(request.ttl_ms) is not int or not 1 <= request.ttl_ms <= MAX_UNITS:
             return "invalid_duration"
+        if not request.maxima:
+            return "invalid_bucket"
         code, value, index = self._call(op, *request.arguments(), report)
         if code == "reserved" and self.telemetry is not None:
             self.telemetry._emit(Event("reserved", "reserve"))

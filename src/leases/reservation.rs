@@ -1,5 +1,6 @@
 use super::Lease;
-use crate::{Bucket, Error};
+use crate::{Bucket, BucketConfig, Error};
+use std::collections::BTreeMap;
 use std::{sync::Mutex, time::Duration};
 
 /// How a payer is charged when the execution ends.
@@ -17,6 +18,11 @@ struct Payers<K> {
     charges: Vec<Charge>,
 }
 
+struct DispatchState<const N: usize> {
+    used: [u64; N],
+    started: bool,
+}
+
 /// Tracks usage of `N` resources for one execution.
 ///
 /// Use the same resource order for the limits, dispatch maxima, and usage
@@ -25,7 +31,7 @@ struct Payers<K> {
 #[must_use]
 pub struct Reservation<K, const N: usize> {
     limits: [u64; N],
-    used: Mutex<[u64; N]>,
+    state: Mutex<DispatchState<N>>,
     margin: Duration,
     payers: Vec<Payers<K>>,
     charge: fn(&K) -> Charge,
@@ -42,46 +48,91 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
         margin: Duration,
         charge: fn(&K) -> Charge,
     ) -> Result<Self, Error> {
+        let charges = Self::charges(&lease.amounts, &lease.configs, limits, charge);
+        Self::bind(lease, limits, margin, charge, charges)
+    }
+
+    // Resolve the mapping exactly once, before a client acquires capacity.
+    pub(crate) fn charges(
+        amounts: &BTreeMap<K, u64>,
+        configs: &BTreeMap<K, BucketConfig>,
+        limits: [u64; N],
+        charge: fn(&K) -> Charge,
+    ) -> Result<Vec<Charge>, Error> {
+        if amounts.is_empty() {
+            return Err(Error::InvalidBucket);
+        }
+        let mut charges = Vec::with_capacity(amounts.len());
+        for (key, amount) in amounts {
+            let mapping = configs
+                .get(key)
+                .map_or_else(|| charge(key), |plan| plan.charge);
+            if let Charge::Meter(i) = mapping
+                && limits.get(i) != Some(amount)
+            {
+                return Err(Error::InvalidMapping);
+            }
+            charges.push(mapping);
+        }
+        Ok(charges)
+    }
+
+    pub(crate) fn bind(
+        lease: Lease<K>,
+        limits: [u64; N],
+        margin: Duration,
+        charge: fn(&K) -> Charge,
+        charges: Result<Vec<Charge>, Error>,
+    ) -> Result<Self, Error> {
         let mut reservation = Self {
             limits,
-            used: Mutex::new([0; N]),
+            state: Mutex::new(DispatchState {
+                used: [0; N],
+                started: false,
+            }),
             margin,
             payers: Vec::new(),
             charge,
         };
-        reservation.attach(lease)?;
+        reservation.add(lease, charges)?;
         Ok(reservation)
     }
 
     /// Add another unused lease during admission, before dispatching work.
     ///
     /// # Errors
-    /// Returns [`Error::Internal`] for outstanding charges, invalid meter indices, or
-    /// mismatched limits. Returns [`Error::Closed`] if any lease has at most
-    /// the dispatch margin left. On error, reports zero usage for the new lease.
-    pub fn attach(&mut self, mut lease: Lease<K>) -> Result<(), Error> {
-        let charges: Vec<_> = lease
-            .amounts
-            .keys()
-            .map(|key| {
-                lease
-                    .configs
-                    .get(key)
-                    .map_or_else(|| (self.charge)(key), |config| config.charge)
-            })
-            .collect();
-        let invalid = self.used.get_mut().map_or(true, |used| *used != [0; N])
-            || charges.iter().zip(lease.amounts.values()).any(|(charge, amount)| {
-                matches!(charge, Charge::Meter(i) if self.limits.get(*i) != Some(amount))
-            });
-        if invalid || lease.remaining() <= self.margin || self.expiring() {
-            lease.settle(|_, _| 0);
-            return Err(if invalid {
-                Error::Internal
-            } else {
-                Error::Closed
-            });
-        }
+    /// Returns [`Error::AlreadyDispatched`] after any successful dispatch,
+    /// [`Error::InvalidMapping`] for invalid meters or mismatched limits, and
+    /// [`Error::Closed`] inside the dispatch margin. On error the new lease
+    /// reports zero usage.
+    pub fn attach(&mut self, lease: Lease<K>) -> Result<(), Error> {
+        let charges = Self::charges(&lease.amounts, &lease.configs, self.limits, self.charge);
+        self.add(lease, charges)
+    }
+
+    fn add(
+        &mut self,
+        mut lease: Lease<K>,
+        charges: Result<Vec<Charge>, Error>,
+    ) -> Result<(), Error> {
+        let checked = self
+            .state
+            .get_mut()
+            .map_err(|_| Error::Internal)
+            .map(|state| state.started);
+        let checked = match checked {
+            Err(error) => Err(error),
+            Ok(true) => Err(Error::AlreadyDispatched),
+            Ok(false) if lease.remaining() <= self.margin || self.expiring() => Err(Error::Closed),
+            Ok(false) => charges,
+        };
+        let charges = match checked {
+            Ok(charges) => charges,
+            Err(error) => {
+                lease.settle(|_, _| 0)?;
+                return Err(error);
+            }
+        };
         lease.configs.clear();
         self.payers.push(Payers { lease, charges });
         Ok(())
@@ -101,20 +152,21 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
     /// left, [`Error::BudgetExceeded`] if a resource would exceed its limit, or [`Error::Internal`] if the
     /// accounting lock is poisoned. An error leaves all balances unchanged.
     pub fn dispatch(&self, maximum: [u64; N]) -> Result<Dispatch<'_, N>, Error> {
-        let mut used = self.used.lock().map_err(|_| Error::Internal)?;
+        let mut state = self.state.lock().map_err(|_| Error::Internal)?;
         if self.expiring() {
             return Err(Error::Closed);
         }
         for i in 0..N {
-            if maximum[i] > self.limits[i] - used[i] {
+            if maximum[i] > self.limits[i] - state.used[i] {
                 return Err(Error::BudgetExceeded);
             }
         }
-        for (total, amount) in used.iter_mut().zip(maximum) {
+        for (total, amount) in state.used.iter_mut().zip(maximum) {
             *total += amount;
         }
+        state.started = true;
         Ok(Dispatch {
-            used: &self.used,
+            state: &self.state,
             maximum,
         })
     }
@@ -123,13 +175,13 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
 impl<K, const N: usize> Drop for Reservation<K, N> {
     fn drop(&mut self) {
         // Poisoned counters cannot justify a refund. Lease drop charges maxima.
-        let Ok(used) = self.used.get_mut() else {
+        let Ok(state) = self.state.get_mut() else {
             return;
         };
         for payer in &mut self.payers {
             for (amount, charge) in payer.lease.amounts.values_mut().zip(&payer.charges) {
                 if let Charge::Meter(i) = charge {
-                    *amount = used[*i];
+                    *amount = state.used[*i];
                 }
             }
         }
@@ -139,7 +191,7 @@ impl<K, const N: usize> Drop for Reservation<K, N> {
 
 /// One in-flight dispatch. Only a definitive report can reduce its debit.
 pub struct Dispatch<'a, const N: usize> {
-    used: &'a Mutex<[u64; N]>,
+    state: &'a Mutex<DispatchState<N>>,
     maximum: [u64; N],
 }
 
@@ -153,8 +205,8 @@ impl<const N: usize> Dispatch<'_, N> {
         if actual.iter().zip(self.maximum).any(|(&n, max)| n > max) {
             return Err(Error::BudgetExceeded);
         }
-        let mut used = self.used.lock().map_err(|_| Error::Internal)?;
-        for ((total, max), n) in used.iter_mut().zip(self.maximum).zip(actual) {
+        let mut state = self.state.lock().map_err(|_| Error::Internal)?;
+        for ((total, max), n) in state.used.iter_mut().zip(self.maximum).zip(actual) {
             *total -= max - n;
         }
         Ok(())

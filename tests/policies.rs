@@ -121,7 +121,10 @@ async fn memory_policies() {
             .unwrap();
         previous = now;
     };
-    trace(&store, 0, tick, async |key| store.available(&key)).await;
+    trace(&store, 0, tick, async |key| {
+        store.usage(&key).unwrap().available()
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -137,39 +140,39 @@ async fn cancellation_releases_slots_and_charges_dispatched_usage_once() {
     hold.dispatch([2]).unwrap();
     client.advance(Duration::from_secs(2)).unwrap();
     let later = client.reserve(amounts(4), [4]).await.unwrap();
-    assert_eq!(client.available(&Slots), 0);
-    let Err(error) = client.reserve_one(Slots, [1]).await else {
+    assert_eq!(client.usage(&Slots).unwrap().available(), 0);
+    let Err(error) = client.reserve_one(Slots, 1).await else {
         panic!("overbooked")
     };
     assert!(matches!(error.recovery(), Some(Recovery::WaitForCapacity)));
     drop(hold);
-    assert_eq!(client.available(&Slots), 1);
-    assert_eq!(client.available(&Window), 0);
+    assert_eq!(client.usage(&Slots).unwrap().available(), 1);
+    assert_eq!(client.usage(&Window).unwrap().available(), 0);
     drop(later);
-    assert_eq!(client.available(&Slots), 2);
-    assert_eq!(client.available(&Window), 4);
-    assert_eq!(client.available(&Credits), 6);
-    assert_eq!(client.available(&Tokens), 6);
+    assert_eq!(client.usage(&Slots).unwrap().available(), 2);
+    assert_eq!(client.usage(&Window).unwrap().available(), 4);
+    assert_eq!(client.usage(&Credits).unwrap().available(), 6);
+    assert_eq!(client.usage(&Tokens).unwrap().available(), 6);
 }
 
 #[tokio::test]
 async fn manual_dispatch_expires_before_the_slot_can_be_reused() {
     let client = MemoryClient::manual(|_| Charge::Fixed);
-    let old = client.reserve_one(Slots, [2]).await.unwrap();
+    let old = client.reserve_one(Slots, 2).await.unwrap();
     client.advance(Duration::from_millis(59_900)).unwrap();
     let Err(error) = old.dispatch([1]) else {
         panic!("ignored dispatch margin")
     };
     assert_eq!(error.recovery(), Some(Recovery::Backoff));
-    assert_eq!(client.available(&Slots), 0);
+    assert_eq!(client.usage(&Slots).unwrap().available(), 0);
     client.advance(Duration::from_millis(100)).unwrap();
-    let next = client.reserve_one(Slots, [2]).await.unwrap();
+    let next = client.reserve_one(Slots, 2).await.unwrap();
     assert!(old.dispatch([1]).is_err());
     drop(old);
-    assert_eq!(client.available(&Slots), 0);
+    assert_eq!(client.usage(&Slots).unwrap().available(), 0);
     next.dispatch([1]).unwrap();
     drop(next);
-    assert_eq!(client.available(&Slots), 2);
+    assert_eq!(client.usage(&Slots).unwrap().available(), 2);
 }
 
 #[cfg(feature = "redis")]
@@ -207,7 +210,7 @@ async fn redis_policies() {
     };
     tick(0).await;
     trace(&store, start, tick, async |key| {
-        store.available(&key).await.unwrap()
+        store.usage(&key).await.unwrap().available()
     })
     .await;
 }

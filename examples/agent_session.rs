@@ -177,9 +177,9 @@ async fn memory() -> Result<()> {
     let client = MemoryClient::manual(charge);
     let key = SessionKey::new(0);
     session(&client, key).await?;
-    assert_eq!(client.available(&Company), 93);
-    assert_eq!(client.available(&Tenant(7)), 43);
-    assert_eq!(client.available(&Provider), 3);
+    assert_eq!(client.usage(&Company)?.available(), 93);
+    assert_eq!(client.usage(&Tenant(7))?.available(), 43);
+    assert_eq!(client.usage(&Provider)?.available(), 3);
     println!("7 credits charged. All provider slots free.");
     assert!(!client.retire_allowance(&Session(key))?);
     client.advance(Duration::from_millis(key.create_before_ms))?;
@@ -214,9 +214,9 @@ async fn redis() -> Result<()> {
     let result = session(&client, key).await;
     client.shutdown().await;
     result?;
-    assert_eq!(store.available(&Company).await?, 93);
-    assert_eq!(store.available(&Tenant(7)).await?, 43);
-    assert_eq!(store.available(&Provider).await?, 3);
+    assert_eq!(store.usage(&Company).await?.available(), 93);
+    assert_eq!(store.usage(&Tenant(7)).await?.available(), 43);
+    assert_eq!(store.usage(&Provider).await?.available(), 3);
     println!("7 credits charged. All provider slots free.");
     // Shutdown drains settlement tasks. Receipts outlive those tasks. A
     // service would run this sweep periodically, independently of workers.

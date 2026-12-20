@@ -1,8 +1,9 @@
 use super::{RedisKey, RedisStore};
 use crate::{
-    BucketConfig, Capabilities, Charge, Lease, QuotaAdmin, QuotaClient, Reservation, ReserveError,
+    BucketConfig, Capabilities, Charge, Error, Lease, QuotaAdmin, QuotaClient, Reservation,
+    ReserveError,
     client::MARGIN,
-    leases::{Error, Outcome, Request, ReservationId},
+    leases::{Outcome, Request, ReservationId},
 };
 use std::{
     collections::BTreeMap,
@@ -110,7 +111,8 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
     /// Stop accepting leases and wait for pending acquisitions, live leases
     /// and background settlement attempts. Drop all reservations before
     /// awaiting this method. A leaked lease can delay shutdown indefinitely.
-    /// Cancelling the wait leaves admission closed. Expiry still covers lost reports.
+    /// Cancelling the wait leaves admission closed. Later acquisitions fail
+    /// with [`Error::ClientClosed`]. Expiry still covers lost reports.
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
         drop(self.pending.write().await);
@@ -189,9 +191,9 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
     pub async fn reserve_one(
         &self,
         key: K,
-        limit: [u64; 1],
+        limit: u64,
     ) -> Result<Reservation<K, 1>, ReserveError<K>> {
-        self.reserve(BTreeMap::from([(key, limit[0])]), limit).await
+        self.reserve(BTreeMap::from([(key, limit)]), [limit]).await
     }
 
     /// Reserve all payers in Redis and settle when the reservation drops.
@@ -218,11 +220,16 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
         limits: [u64; N],
         configs: BTreeMap<K, BucketConfig>,
     ) -> Result<Reservation<K, N>, ReserveError<K>> {
-        Reservation::new(
+        if let Some(key) = crate::leases::extra_config(&amounts, &configs) {
+            return Err(ReserveError::denied(key, crate::Recovery::RefreshPlan));
+        }
+        let charges = Reservation::charges(&amounts, &configs, limits, self.charge)?;
+        Reservation::bind(
             self.lease_configured(amounts, configs).await?,
             limits,
             MARGIN,
             self.charge,
+            Ok(charges),
         )
         .map_err(Into::into)
     }
@@ -251,9 +258,12 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
             .pending
             .clone()
             .try_read_owned()
-            .map_err(|_| Error::Closed)?;
+            .map_err(|_| Error::ClientClosed)?;
         if self.closing.load(Ordering::Acquire) {
-            return Err(Error::Closed.into());
+            return Err(Error::ClientClosed.into());
+        }
+        if amounts.is_empty() {
+            return Err(Error::InvalidBucket.into());
         }
         let timing = self.timing;
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::Internal)?;
@@ -402,14 +412,14 @@ mod tests {
             started: Instant::now(),
             issued_ms: 0,
         });
-        let Err(stale) = client.reserve_one(Key(0), [5000]).await else {
+        let Err(stale) = client.reserve_one(Key(0), 5000).await else {
             panic!("accepted stale time")
         };
         assert!(matches!(stale, ReserveError::Failed(Error::OutsideWindow)));
         assert!(client.sample.lock().unwrap().is_none());
-        assert_eq!(store.available(&Key(0)).await.unwrap(), 5000);
-        let hold = client.reserve_one(Key(0), [5000]).await.unwrap();
-        let Err(denial) = client.reserve_one(Key(0), [5000]).await else {
+        assert_eq!(store.usage(&Key(0)).await.unwrap().available(), 5000);
+        let hold = client.reserve_one(Key(0), 5000).await.unwrap();
+        let Err(denial) = client.reserve_one(Key(0), 5000).await else {
             panic!("duplicate lease")
         };
         assert_eq!(denial.recovery(), Some(crate::Recovery::WaitForCapacity));
@@ -515,7 +525,7 @@ mod tests {
         })
         .await
         .unwrap();
-        lease.settle(|_, _| 0);
+        lease.settle(|_, _| 0).unwrap();
         let report = receive.await.unwrap();
         let calls = Cell::new(0);
         let settled = settle_with_retry(SettlementTiming::default(), || async {
@@ -529,7 +539,7 @@ mod tests {
         .await;
         assert_eq!(settled, Some(Outcome::Settled));
         assert_eq!(calls.get(), 2);
-        assert_eq!(store.available(&Key(0)).await.unwrap(), 5000);
-        assert_eq!(store.available(&Key(1)).await.unwrap(), 64);
+        assert_eq!(store.usage(&Key(0)).await.unwrap().available(), 5000);
+        assert_eq!(store.usage(&Key(1)).await.unwrap().available(), 64);
     }
 }

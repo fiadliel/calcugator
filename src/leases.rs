@@ -1,7 +1,7 @@
 //! Retryable, asynchronous quota reservations with store-owned expiry.
 //! One worker owns each ID. Retrying an RPC never authorizes duplicate work.
 
-pub use crate::Error;
+use crate::Error;
 use crate::ReserveError;
 use crate::{Bucket, BucketConfig, Buckets, MemoryHold};
 use std::{
@@ -53,7 +53,7 @@ pub struct Request<K> {
     pub id: ReservationId,
     /// Positive whole milliseconds up to [`MAX_LEASE_TTL`], starting at admission.
     pub ttl: Duration,
-    /// Maximum debit for every payer.
+    /// Maximum debit for each payer. At least one payer is required.
     pub amounts: BTreeMap<K, u64>,
     /// Expected published plans. Omit keys that use static policies.
     pub configs: BTreeMap<K, BucketConfig>,
@@ -71,6 +71,9 @@ pub(crate) fn extra_config<'a, K: Ord>(
 impl<K: Bucket> Request<K> {
     pub(crate) fn validate(&self) -> Result<(), ReserveError<K>> {
         validate_ttl(self.ttl)?;
+        if self.amounts.is_empty() {
+            return Err(Error::InvalidBucket.into());
+        }
         if let Some(key) = extra_config(&self.amounts, &self.configs) {
             return Err(ReserveError::denied(key, crate::Recovery::RefreshPlan));
         }
@@ -105,6 +108,14 @@ pub enum Status {
 /// all payers and the reservation record. Dropping an RPC future can lose
 /// its reply even when the change has committed.
 pub trait QuotaStore<K>: Send + Sync {
+    /// Remaining time on a locally controlled clock. Remote stores use the
+    /// default to measure elapsed time from the start of the reserve RPC.
+    /// Manual stores must return zero for unknown or closed IDs. This method
+    /// runs on the dispatch path and must never perform network I/O.
+    fn local_remaining(&self, _id: ReservationId) -> Option<Duration> {
+        None
+    }
+
     /// Reserve once or return the existing status. Only an open lease
     /// permits work, and only for the original worker.
     fn reserve(
@@ -126,13 +137,13 @@ pub trait QuotaStore<K>: Send + Sync {
 }
 
 /// Immutable settlement payload. Retry by sending this same report again.
-pub struct Report<K, S> {
+pub struct SettlementReport<K, S> {
     pub(crate) store: Arc<S>,
     request: Request<K>,
     usage: BTreeMap<K, u64>,
 }
 
-impl<K, S: QuotaStore<K>> Report<K, S> {
+impl<K, S: QuotaStore<K>> SettlementReport<K, S> {
     /// Submit the original request and final usage.
     ///
     /// # Errors
@@ -142,7 +153,7 @@ impl<K, S: QuotaStore<K>> Report<K, S> {
     }
 }
 
-impl<K: Bucket> Report<K, MemoryStore<K>> {
+impl<K: Bucket> SettlementReport<K, MemoryStore<K>> {
     /// Settle immediately on the in-process backend.
     ///
     /// # Errors
@@ -194,8 +205,9 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
     pub async fn acquire<S: QuotaStore<K> + 'static>(
         store: Arc<S>,
         request: Request<K>,
-        close: impl FnOnce(Report<K, S>) + Send + Sync + 'static,
+        close: impl FnOnce(SettlementReport<K, S>) + Send + Sync + 'static,
     ) -> Result<Self, ReserveError<K>> {
+        request.validate()?;
         let mut started = std::time::Instant::now();
         let reply = match store.reserve(&request).await {
             Err(ReserveError::Failed(Error::Unavailable)) => {
@@ -210,30 +222,37 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
         let Status::Open { remaining } = reply else {
             return Err(Error::Closed.into());
         };
-        let deadline = started
-            .checked_add(remaining)
-            .ok_or(Error::InvalidDuration)?;
+        let id = request.id;
+        let deadline = if store.local_remaining(id).is_some() {
+            let clock = store.clone();
+            Deadline::Manual(Box::new(move || {
+                clock.local_remaining(id).unwrap_or_default()
+            }))
+        } else {
+            Deadline::Real(
+                started
+                    .checked_add(remaining)
+                    .ok_or(Error::InvalidDuration)?,
+            )
+        };
         let configs = request.configs.clone();
-        let mut lease = Self::with_close(
-            request.amounts.clone(),
-            Deadline::Real(deadline),
-            move |usage| {
-                close(Report {
-                    store,
-                    request,
-                    usage,
-                });
-            },
-        );
+        let mut lease = Self::with_close(request.amounts.clone(), deadline, move |usage| {
+            close(SettlementReport {
+                store,
+                request,
+                usage,
+            });
+        });
         lease.configs = configs;
         if lease.remaining().is_zero() {
-            lease.settle(|_, _| 0);
+            lease.settle(|_, _| 0)?;
             return Err(Error::Closed.into());
         }
         Ok(lease)
     }
 
-    /// Conservative time available from the start of the successful RPC.
+    /// Time left on the manual clock, or a conservative estimate measured
+    /// from the start of the successful RPC for remote stores.
     /// Allow a clock margin and check again before each external dispatch.
     #[must_use]
     pub fn remaining(&self) -> Duration {
@@ -245,18 +264,24 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
 
     /// Report actual usage for every reserved payer. If any amount is invalid,
     /// charge the full lease. A panic while computing usage also keeps the debit.
-    pub fn settle(mut self, usage: impl Fn(&K, u64) -> u64) {
+    /// Success means the close handler received the report. Delivery may still be pending.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidUsage`] after submitting the full debit if any
+    /// payer exceeds its maximum.
+    pub fn settle(mut self, usage: impl Fn(&K, u64) -> u64) -> Result<(), Error> {
         let mut report = BTreeMap::new();
         for (key, &max) in &self.amounts {
             let used = usage(key, max);
             if used > max {
-                return;
+                return Err(Error::InvalidUsage);
             }
             report.insert(key.clone(), used);
         }
         if let Some(close) = self.close.take() {
             close(report);
         }
+        Ok(())
     }
 }
 
@@ -399,12 +424,6 @@ impl<K: Bucket> MemoryStore<K> {
     pub fn usage(&self, key: &K) -> Result<crate::Usage, Error> {
         self.lock()?.buckets.usage(key)
     }
-
-    /// Inspect free capacity. A poisoned store reports zero.
-    #[must_use]
-    pub fn available(&self, key: &K) -> u64 {
-        self.lock().map_or(0, |state| state.buckets.available(key))
-    }
 }
 
 impl<K: Bucket> Record<K> {
@@ -435,6 +454,18 @@ impl<K: Bucket> Record<K> {
     reason = "The reference backend commits on first poll, never at future construction"
 )]
 impl<K: Bucket + Send + Sync> QuotaStore<K> for MemoryStore<K> {
+    fn local_remaining(&self, id: ReservationId) -> Option<Duration> {
+        Some(
+            self.lock()
+                .map_or(Duration::ZERO, |state| match state.records.get(&id) {
+                    Some(record) if matches!(record.phase, Phase::Open(_)) => {
+                        record.deadline.saturating_sub(state.now)
+                    }
+                    _ => Duration::ZERO,
+                }),
+        )
+    }
+
     async fn reserve(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
         let start = self.telemetry.start();
         let result = self.reserve_now(request);
@@ -519,6 +550,9 @@ impl<K: Bucket> MemoryStore<K> {
         let mut state = self.lock()?;
         let now = state.now;
         validate_ttl(request.ttl)?;
+        if request.amounts.is_empty() {
+            return Err(Error::InvalidBucket);
+        }
         if extra_config(&request.amounts, &request.configs).is_some() {
             return Err(Error::RevisionConflict);
         }

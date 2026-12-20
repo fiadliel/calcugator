@@ -1,8 +1,8 @@
 //! One short lease per tool call. No worker holds a lease between turns.
 use calcugator::{
-    Bucket, BucketConfig, Charge, Lease, MemoryStore, Policy, QuotaAdmin, QuotaClient, QuotaStore,
-    Recovery, Reservation, ReserveError,
-    leases::{Error, Outcome, Report, Request, ReservationId, Status},
+    Bucket, BucketConfig, Charge, Error, Lease, MemoryStore, Policy, QuotaAdmin, QuotaClient,
+    QuotaStore, Recovery, Reservation, ReserveError,
+    leases::{Outcome, Request, ReservationId, SettlementReport, Status},
 };
 use futures::channel::oneshot;
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -67,7 +67,13 @@ fn step(
 async fn start<S: QuotaStore<Payer> + 'static>(
     store: &Arc<S>,
     request: &Request<Payer>,
-) -> Result<(Reservation<Payer, 1>, oneshot::Receiver<Report<Payer, S>>), ReserveError<Payer>> {
+) -> Result<
+    (
+        Reservation<Payer, 1>,
+        oneshot::Receiver<SettlementReport<Payer, S>>,
+    ),
+    ReserveError<Payer>,
+> {
     let (send, receive) = oneshot::channel();
     let lease = Lease::acquire(store.clone(), request.clone(), move |report| {
         let _ = send.send(report);
@@ -340,12 +346,15 @@ async fn configured_session(client: &(impl QuotaClient<Payer> + QuotaAdmin<Payer
         ..plan(1, 10)
     };
     drop(client.publish(tenant, config));
-    let unconfigured = client.reserve_one(tenant, [1]).await.unwrap();
+    let unconfigured = client.reserve_one(tenant, 1).await.unwrap();
     drop(unconfigured);
 
     client.publish(tenant, config).await.unwrap();
     let amounts = BTreeMap::from([(session, 4), (tenant, 3)]);
-    let Err(stale) = client.reserve(amounts.clone(), [4, 3]).await else {
+    let Err(stale) = client
+        .reserve(BTreeMap::from([(session, 4), (tenant, 4)]), [4, 3])
+        .await
+    else {
         panic!("missing tenant plan accepted")
     };
     assert_eq!(stale.payer(), Some(&tenant));
@@ -360,7 +369,7 @@ async fn configured_session(client: &(impl QuotaClient<Payer> + QuotaAdmin<Payer
     assert!(!client.retire_allowance(&session).await.unwrap());
     ticket.finish([2, 1]).unwrap();
     drop(hold);
-    let Err(denial) = client.reserve_one(session, [1]).await else {
+    let Err(denial) = client.reserve_one(session, 1).await else {
         panic!("closed session admitted work")
     };
     assert_closed(&denial);
@@ -371,7 +380,7 @@ async fn configured_session(client: &(impl QuotaClient<Payer> + QuotaAdmin<Payer
 async fn memory_client_uses_shared_contract() {
     let client = calcugator::MemoryClient::manual(|_| Charge::Meter(0));
     assert!(configured_session(&client).await);
-    assert_eq!(client.available(&Tenant(7)), 9);
+    assert_eq!(client.usage(&Tenant(7)).unwrap().available(), 9);
 }
 
 #[cfg(feature = "redis")]
@@ -390,21 +399,21 @@ async fn redis_client_uses_shared_contract() {
         RedisClient::new(store.clone(), Duration::from_secs(5), |_| Charge::Meter(0)).unwrap();
     assert!(!configured_session(&client).await);
     client.shutdown().await;
-    assert_eq!(store.available(&Tenant(7)).await.unwrap(), 9);
+    assert_eq!(store.usage(&Tenant(7)).await.unwrap().available(), 9);
 }
 
 #[tokio::test]
 async fn local_client_has_no_replay_window() {
     let client = calcugator::MemoryClient::manual(|_| Charge::Meter(0));
     let key = Session(1);
-    let hold = client.reserve_one(key, [4]).await.unwrap();
+    let hold = client.reserve_one(key, 4).await.unwrap();
     client.close_allowance(key).unwrap();
     assert!(!client.retire_allowance(&key).unwrap());
     hold.dispatch([4]).unwrap().finish([2]).unwrap();
     drop(hold);
     assert!(client.retire_allowance(&key).unwrap());
-    assert_eq!(client.available(&key), 0);
-    let Err(error) = client.reserve_one(key, [1]).await else {
+    assert_eq!(client.usage(&key).unwrap().available(), 0);
+    let Err(error) = client.reserve_one(key, 1).await else {
         panic!("session reopened")
     };
     assert_closed(&error);
@@ -423,7 +432,7 @@ async fn memory_agent_session() {
                 .unwrap();
             previous = now;
         },
-        async |key| store.available(&key),
+        async |key| store.usage(&key).unwrap().available(),
     )
     .await;
 }
@@ -471,7 +480,7 @@ async fn redis_agent_session() {
     };
     tick(0).await;
     trace(&store, start, tick, async |key| {
-        store.available(&key).await.unwrap()
+        store.usage(&key).await.unwrap().available()
     })
     .await;
 

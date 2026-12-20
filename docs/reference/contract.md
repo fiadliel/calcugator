@@ -35,7 +35,9 @@ encoding rules.
 A payer is a stable key with a default policy. All participants must agree
 on key identity, total order, units, policies and charge mappings. A plan
 contains an unsigned 64-bit revision, policy and charge mapping. Each
-payer appears at most once in a request.
+payer appears at most once in a request. Reservations and settlements
+require at least one payer. Return `invalid_bucket` for an empty payer set
+before looking up a receipt. A zero debit is valid.
 
 Use nonnegative integer units. For portability, keep capacity, refill
 rate and debits within 32 unsigned bits. Use whole-second positive

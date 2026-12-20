@@ -1,0 +1,578 @@
+pub mod calcugator
+pub mod calcugator::leases
+pub enum calcugator::leases::Outcome
+pub calcugator::leases::Outcome::Expired
+pub calcugator::leases::Outcome::Settled
+impl core::clone::Clone for calcugator::leases::Outcome
+pub fn calcugator::leases::Outcome::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::leases::Outcome
+impl core::cmp::PartialEq for calcugator::leases::Outcome
+pub fn calcugator::leases::Outcome::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::leases::Outcome
+pub fn calcugator::leases::Outcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::leases::Outcome
+impl core::marker::StructuralPartialEq for calcugator::leases::Outcome
+pub enum calcugator::leases::Status
+pub calcugator::leases::Status::Closed(calcugator::leases::Outcome)
+pub calcugator::leases::Status::Open
+pub calcugator::leases::Status::Open::remaining: core::time::Duration
+impl core::clone::Clone for calcugator::leases::Status
+pub fn calcugator::leases::Status::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::leases::Status
+impl core::cmp::PartialEq for calcugator::leases::Status
+pub fn calcugator::leases::Status::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::leases::Status
+pub fn calcugator::leases::Status::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::leases::Status
+impl core::marker::StructuralPartialEq for calcugator::leases::Status
+pub struct calcugator::leases::Lease<K>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::leases::Lease<K>
+pub async fn calcugator::leases::Lease<K>::acquire<S: calcugator::leases::QuotaStore<K> + 'static>(alloc::rcs::arc::Arc<S>, calcugator::leases::Request<K>, impl core::ops::function::FnOnce(calcugator::leases::SettlementReport<K, S>) + core::marker::Send + core::marker::Sync + 'static) -> core::result::Result<Self, calcugator::ReserveError<K>>
+pub fn calcugator::leases::Lease<K>::remaining(&self) -> core::time::Duration
+pub fn calcugator::leases::Lease<K>::settle(self, impl core::ops::function::Fn(&K, u64) -> u64) -> core::result::Result<(), calcugator::Error>
+impl<K> core::ops::drop::Drop for calcugator::leases::Lease<K>
+pub fn calcugator::leases::Lease<K>::drop(&mut self)
+pub struct calcugator::leases::MemoryStore<K: calcugator::Bucket>
+impl<K: calcugator::Bucket> calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::advance(&self, core::time::Duration) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::usage(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::with_telemetry(self, calcugator::telemetry::Telemetry) -> Self
+impl<K: calcugator::Bucket> calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::settle_now(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::sweep_now(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::leases::MemoryStore<K>
+pub const calcugator::leases::MemoryStore<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::leases::MemoryStore<K>
+pub async fn calcugator::leases::MemoryStore<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::leases::MemoryStore<K>::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::leases::MemoryStore<K>::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::Bucket> core::default::Default for calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::default() -> Self
+pub struct calcugator::leases::Request<K>
+pub calcugator::leases::Request::amounts: alloc::collections::btree::map::BTreeMap<K, u64>
+pub calcugator::leases::Request::configs: alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>
+pub calcugator::leases::Request::id: calcugator::leases::ReservationId
+pub calcugator::leases::Request::ttl: core::time::Duration
+impl<K: core::clone::Clone> core::clone::Clone for calcugator::leases::Request<K>
+pub fn calcugator::leases::Request<K>::clone(&self) -> Self
+impl<K: core::cmp::Eq> core::cmp::Eq for calcugator::leases::Request<K>
+impl<K: core::cmp::PartialEq> core::cmp::PartialEq for calcugator::leases::Request<K>
+pub fn calcugator::leases::Request<K>::eq(&self, &Self) -> bool
+impl<K: core::cmp::PartialEq> core::marker::StructuralPartialEq for calcugator::leases::Request<K>
+impl<K: core::fmt::Debug> core::fmt::Debug for calcugator::leases::Request<K>
+pub fn calcugator::leases::Request<K>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct calcugator::leases::ReservationId
+pub calcugator::leases::ReservationId::issued_ms: u64
+pub calcugator::leases::ReservationId::nonce: u128
+impl core::clone::Clone for calcugator::leases::ReservationId
+pub fn calcugator::leases::ReservationId::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::leases::ReservationId
+impl core::cmp::Ord for calcugator::leases::ReservationId
+pub fn calcugator::leases::ReservationId::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for calcugator::leases::ReservationId
+pub fn calcugator::leases::ReservationId::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for calcugator::leases::ReservationId
+pub fn calcugator::leases::ReservationId::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for calcugator::leases::ReservationId
+pub fn calcugator::leases::ReservationId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::leases::ReservationId
+impl core::marker::StructuralPartialEq for calcugator::leases::ReservationId
+pub struct calcugator::leases::SettlementReport<K, S>
+impl<K, S: calcugator::leases::QuotaStore<K>> calcugator::leases::SettlementReport<K, S>
+pub async fn calcugator::leases::SettlementReport<K, S>::send(&self) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+impl<K: calcugator::Bucket> calcugator::leases::SettlementReport<K, calcugator::leases::MemoryStore<K>>
+pub fn calcugator::leases::SettlementReport<K, calcugator::leases::MemoryStore<K>>::send_now(&self) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub const calcugator::leases::MAX_LEASE_TTL: core::time::Duration
+pub const calcugator::leases::REPLAY_WINDOW: core::time::Duration
+pub trait calcugator::leases::QuotaStore<K>: core::marker::Send + core::marker::Sync
+pub fn calcugator::leases::QuotaStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub fn calcugator::leases::QuotaStore::reserve(&self, &calcugator::leases::Request<K>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::leases::QuotaStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::leases::Outcome, calcugator::Error>> + core::marker::Send
+pub fn calcugator::leases::QuotaStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> impl core::future::future::Future<Output = core::result::Result<usize, calcugator::Error>> + core::marker::Send
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::leases::MemoryStore<K>::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::leases::MemoryStore<K>::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::redis::RedisStore
+pub fn calcugator::redis::RedisStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::redis::RedisStore::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::redis::RedisStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+pub mod calcugator::redis
+pub struct calcugator::redis::RedisClient<K>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::redis::RedisClient<K>
+pub async fn calcugator::redis::RedisClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::lease(&self, alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Lease<K>, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisClient<K>::lease_configured(&self, alloc::collections::btree::map::BTreeMap<K, u64>, alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> core::result::Result<calcugator::leases::Lease<K>, calcugator::ReserveError<K>>
+pub fn calcugator::redis::RedisClient<K>::new(alloc::rcs::arc::Arc<calcugator::redis::RedisStore>, core::time::Duration, fn(&K) -> calcugator::Charge) -> core::result::Result<Self, calcugator::Error>
+pub fn calcugator::redis::RedisClient<K>::new_with_timing(alloc::rcs::arc::Arc<calcugator::redis::RedisStore>, core::time::Duration, fn(&K) -> calcugator::Charge, calcugator::redis::SettlementTiming) -> core::result::Result<Self, calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisClient<K>::reserve_one(&self, K, u64) -> core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::shutdown(&self)
+pub async fn calcugator::redis::RedisClient<K>::usage(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::redis::RedisClient<K>
+pub const calcugator::redis::RedisClient<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::redis::RedisClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaClient<K> for calcugator::redis::RedisClient<K>
+pub fn calcugator::redis::RedisClient<K>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::redis::RedisClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::redis::RedisClient<K>::reserve_one(&self, K, u64) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>> + core::marker::Send
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisClient<K>
+pub async fn calcugator::redis::RedisClient<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+pub struct calcugator::redis::RedisConfig<'a>
+pub calcugator::redis::RedisConfig::namespace: &'a str
+pub calcugator::redis::RedisConfig::url: &'a str
+impl<'a> core::clone::Clone for calcugator::redis::RedisConfig<'a>
+pub fn calcugator::redis::RedisConfig<'a>::clone(&self) -> Self
+impl<'a> core::marker::Copy for calcugator::redis::RedisConfig<'a>
+pub struct calcugator::redis::RedisStore
+impl calcugator::redis::RedisStore
+pub async fn calcugator::redis::RedisStore::close_allowance<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync>(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::create_grant<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync>(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
+pub fn calcugator::redis::RedisStore::new(calcugator::redis::RedisConfig<'_>) -> core::result::Result<Self, calcugator::Error>
+pub async fn calcugator::redis::RedisStore::publish<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync>(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::retire_allowance<K: calcugator::redis::RedisKey + core::marker::Sync>(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub async fn calcugator::redis::RedisStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+pub async fn calcugator::redis::RedisStore::usage<K: calcugator::redis::RedisKey + core::marker::Sync>(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
+pub fn calcugator::redis::RedisStore::with_telemetry(self, calcugator::telemetry::Telemetry) -> Self
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::redis::RedisStore
+pub const calcugator::redis::RedisStore::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::redis::RedisStore::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisStore
+pub async fn calcugator::redis::RedisStore::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::redis::RedisStore
+pub fn calcugator::redis::RedisStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::redis::RedisStore::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::redis::RedisStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+pub struct calcugator::redis::SettlementTiming
+pub calcugator::redis::SettlementTiming::attempt: core::time::Duration
+pub calcugator::redis::SettlementTiming::total: core::time::Duration
+impl core::clone::Clone for calcugator::redis::SettlementTiming
+pub fn calcugator::redis::SettlementTiming::clone(&self) -> Self
+impl core::default::Default for calcugator::redis::SettlementTiming
+pub fn calcugator::redis::SettlementTiming::default() -> Self
+impl core::fmt::Debug for calcugator::redis::SettlementTiming
+pub fn calcugator::redis::SettlementTiming::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::redis::SettlementTiming
+pub trait calcugator::redis::RedisKey: calcugator::Bucket
+pub fn calcugator::redis::RedisKey::redis_key(&self) -> alloc::string::String
+pub mod calcugator::telemetry
+#[non_exhaustive] pub struct calcugator::telemetry::Event
+pub calcugator::telemetry::Event::count: usize
+pub calcugator::telemetry::Event::elapsed: core::option::Option<core::time::Duration>
+pub calcugator::telemetry::Event::name: &'static str
+pub calcugator::telemetry::Event::operation: &'static str
+pub calcugator::telemetry::Event::policy: core::option::Option<&'static str>
+pub calcugator::telemetry::Event::reason: core::option::Option<&'static str>
+impl calcugator::telemetry::Event
+pub fn calcugator::telemetry::Event::trace(&self)
+impl core::clone::Clone for calcugator::telemetry::Event
+pub fn calcugator::telemetry::Event::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::telemetry::Event
+impl core::cmp::PartialEq for calcugator::telemetry::Event
+pub fn calcugator::telemetry::Event::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::telemetry::Event
+pub fn calcugator::telemetry::Event::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::telemetry::Event
+impl core::marker::StructuralPartialEq for calcugator::telemetry::Event
+pub struct calcugator::telemetry::Telemetry(_)
+impl calcugator::telemetry::Telemetry
+pub fn calcugator::telemetry::Telemetry::channel(core::num::nonzero::NonZeroUsize) -> (Self, std::sync::mpsc::Receiver<calcugator::telemetry::Event>)
+pub fn calcugator::telemetry::Telemetry::dropped(&self) -> u64
+impl core::clone::Clone for calcugator::telemetry::Telemetry
+pub fn calcugator::telemetry::Telemetry::clone(&self) -> Self
+impl core::default::Default for calcugator::telemetry::Telemetry
+pub fn calcugator::telemetry::Telemetry::default() -> Self
+pub enum calcugator::Availability
+pub calcugator::Availability::Available
+pub calcugator::Availability::Closed
+pub calcugator::Availability::Exhausted
+pub calcugator::Availability::Temporary
+impl core::clone::Clone for calcugator::Availability
+pub fn calcugator::Availability::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Availability
+impl core::cmp::PartialEq for calcugator::Availability
+pub fn calcugator::Availability::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Availability
+pub fn calcugator::Availability::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Availability
+impl core::marker::StructuralPartialEq for calcugator::Availability
+pub enum calcugator::Charge
+pub calcugator::Charge::Fixed
+pub calcugator::Charge::Meter(usize)
+impl core::clone::Clone for calcugator::Charge
+pub fn calcugator::Charge::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Charge
+impl core::cmp::PartialEq for calcugator::Charge
+pub fn calcugator::Charge::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Charge
+pub fn calcugator::Charge::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Charge
+impl core::marker::StructuralPartialEq for calcugator::Charge
+#[non_exhaustive] pub enum calcugator::Error
+pub calcugator::Error::AllowanceClosed
+pub calcugator::Error::AlreadyDispatched
+pub calcugator::Error::Backend
+pub calcugator::Error::BudgetExceeded
+pub calcugator::Error::ClientClosed
+pub calcugator::Error::Closed
+pub calcugator::Error::Conflict
+pub calcugator::Error::Internal
+pub calcugator::Error::InvalidBucket
+pub calcugator::Error::InvalidDuration
+pub calcugator::Error::InvalidMapping
+pub calcugator::Error::InvalidUsage
+pub calcugator::Error::OutsideWindow
+pub calcugator::Error::RevisionConflict
+pub calcugator::Error::Unavailable
+pub calcugator::Error::Unknown
+impl calcugator::Error
+pub fn calcugator::Error::recovery(self) -> core::option::Option<calcugator::Recovery>
+impl core::clone::Clone for calcugator::Error
+pub fn calcugator::Error::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Error
+impl core::cmp::PartialEq for calcugator::Error
+pub fn calcugator::Error::eq(&self, &Self) -> bool
+impl core::error::Error for calcugator::Error
+impl core::fmt::Debug for calcugator::Error
+pub fn calcugator::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for calcugator::Error
+pub fn calcugator::Error::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Error
+impl core::marker::StructuralPartialEq for calcugator::Error
+impl<K> core::convert::From<calcugator::Error> for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::from(calcugator::Error) -> Self
+pub enum calcugator::Policy
+pub calcugator::Policy::Allowance
+pub calcugator::Policy::Allowance::capacity: u64
+pub calcugator::Policy::Concurrent
+pub calcugator::Policy::Concurrent::capacity: u64
+pub calcugator::Policy::FixedWindow
+pub calcugator::Policy::FixedWindow::capacity: u64
+pub calcugator::Policy::FixedWindow::offset_secs: u32
+pub calcugator::Policy::FixedWindow::period_secs: core::num::nonzero::NonZeroU32
+pub calcugator::Policy::Grant
+pub calcugator::Policy::Grant::capacity: u64
+pub calcugator::Policy::Grant::create_before_ms: u64
+pub calcugator::Policy::SlidingWindow
+pub calcugator::Policy::SlidingWindow::capacity: u64
+pub calcugator::Policy::SlidingWindow::period_secs: core::num::nonzero::NonZeroU32
+pub calcugator::Policy::SlidingWindow::precision: calcugator::Precision
+pub calcugator::Policy::TokenBucket
+pub calcugator::Policy::TokenBucket::capacity: u64
+pub calcugator::Policy::TokenBucket::refill_per_sec: u64
+impl calcugator::Policy
+pub const fn calcugator::Policy::capacity(self) -> u64
+impl core::clone::Clone for calcugator::Policy
+pub fn calcugator::Policy::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Policy
+impl core::cmp::PartialEq for calcugator::Policy
+pub fn calcugator::Policy::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Policy
+pub fn calcugator::Policy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Policy
+impl core::marker::StructuralPartialEq for calcugator::Policy
+pub enum calcugator::Precision
+pub calcugator::Precision::Exact
+pub calcugator::Precision::Rotating
+pub calcugator::Precision::Rotating::slices: core::num::nonzero::NonZeroU32
+impl core::clone::Clone for calcugator::Precision
+pub fn calcugator::Precision::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Precision
+impl core::cmp::PartialEq for calcugator::Precision
+pub fn calcugator::Precision::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Precision
+pub fn calcugator::Precision::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Precision
+impl core::marker::StructuralPartialEq for calcugator::Precision
+#[non_exhaustive] pub enum calcugator::Recovery
+pub calcugator::Recovery::AllowanceClosed
+pub calcugator::Recovery::Backoff
+pub calcugator::Recovery::ReduceRequest
+pub calcugator::Recovery::RefreshPlan
+pub calcugator::Recovery::RequestQuota
+pub calcugator::Recovery::RetryAfter
+pub calcugator::Recovery::RetryAfter::seconds: u64
+pub calcugator::Recovery::WaitForCapacity
+impl core::clone::Clone for calcugator::Recovery
+pub fn calcugator::Recovery::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Recovery
+impl core::cmp::PartialEq for calcugator::Recovery
+pub fn calcugator::Recovery::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Recovery
+pub fn calcugator::Recovery::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Recovery
+impl core::marker::StructuralPartialEq for calcugator::Recovery
+pub enum calcugator::ReserveError<K>
+pub calcugator::ReserveError::Denied
+pub calcugator::ReserveError::Denied::payer: K
+pub calcugator::ReserveError::Denied::recovery: calcugator::Recovery
+pub calcugator::ReserveError::Failed(calcugator::Error)
+impl<K> calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::payer(&self) -> core::option::Option<&K>
+pub fn calcugator::ReserveError<K>::recovery(&self) -> core::option::Option<calcugator::Recovery>
+impl<K: core::clone::Clone> core::clone::Clone for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::clone(&self) -> Self
+impl<K: core::cmp::Eq> core::cmp::Eq for calcugator::ReserveError<K>
+impl<K: core::cmp::PartialEq> core::cmp::PartialEq for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::eq(&self, &Self) -> bool
+impl<K: core::cmp::PartialEq> core::marker::StructuralPartialEq for calcugator::ReserveError<K>
+impl<K> core::convert::From<calcugator::Error> for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::from(calcugator::Error) -> Self
+impl<K> core::error::Error for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl<K> core::fmt::Debug for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<K> core::fmt::Display for calcugator::ReserveError<K>
+pub fn calcugator::ReserveError<K>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum calcugator::Usage
+pub calcugator::Usage::Balance
+pub calcugator::Usage::Balance::capacity: u64
+pub calcugator::Usage::Balance::held: u64
+pub calcugator::Usage::Balance::spent: u64
+pub calcugator::Usage::Blocked
+impl calcugator::Usage
+pub const fn calcugator::Usage::available(self) -> u64
+impl core::clone::Clone for calcugator::Usage
+pub fn calcugator::Usage::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Usage
+impl core::cmp::PartialEq for calcugator::Usage
+pub fn calcugator::Usage::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Usage
+pub fn calcugator::Usage::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Usage
+impl core::marker::StructuralPartialEq for calcugator::Usage
+pub struct calcugator::BucketConfig
+pub calcugator::BucketConfig::charge: calcugator::Charge
+pub calcugator::BucketConfig::policy: calcugator::Policy
+pub calcugator::BucketConfig::revision: u64
+impl core::clone::Clone for calcugator::BucketConfig
+pub fn calcugator::BucketConfig::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::BucketConfig
+impl core::cmp::PartialEq for calcugator::BucketConfig
+pub fn calcugator::BucketConfig::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::BucketConfig
+pub fn calcugator::BucketConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::BucketConfig
+impl core::marker::StructuralPartialEq for calcugator::BucketConfig
+#[non_exhaustive] pub struct calcugator::Capabilities
+pub calcugator::Capabilities::exact_sliding: bool
+pub calcugator::Capabilities::max_slices: u32
+pub calcugator::Capabilities::max_sweep: usize
+pub calcugator::Capabilities::max_units: u64
+pub calcugator::Capabilities::resolution: core::time::Duration
+impl calcugator::Capabilities
+pub const calcugator::Capabilities::MEMORY: Self
+pub const calcugator::Capabilities::REDIS: Self
+pub fn calcugator::Capabilities::validate(self, calcugator::Policy) -> core::result::Result<(), calcugator::Error>
+impl core::clone::Clone for calcugator::Capabilities
+pub fn calcugator::Capabilities::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::Capabilities
+impl core::cmp::PartialEq for calcugator::Capabilities
+pub fn calcugator::Capabilities::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::Capabilities
+pub fn calcugator::Capabilities::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::Capabilities
+impl core::marker::StructuralPartialEq for calcugator::Capabilities
+pub struct calcugator::Dispatch<'a, const N: usize>
+impl<const N: usize> calcugator::Dispatch<'_, N>
+pub fn calcugator::Dispatch<'_, N>::finish(self, [u64; N]) -> core::result::Result<(), calcugator::Error>
+pub struct calcugator::Lease<K>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::leases::Lease<K>
+pub async fn calcugator::leases::Lease<K>::acquire<S: calcugator::leases::QuotaStore<K> + 'static>(alloc::rcs::arc::Arc<S>, calcugator::leases::Request<K>, impl core::ops::function::FnOnce(calcugator::leases::SettlementReport<K, S>) + core::marker::Send + core::marker::Sync + 'static) -> core::result::Result<Self, calcugator::ReserveError<K>>
+pub fn calcugator::leases::Lease<K>::remaining(&self) -> core::time::Duration
+pub fn calcugator::leases::Lease<K>::settle(self, impl core::ops::function::Fn(&K, u64) -> u64) -> core::result::Result<(), calcugator::Error>
+impl<K> core::ops::drop::Drop for calcugator::leases::Lease<K>
+pub fn calcugator::leases::Lease<K>::drop(&mut self)
+pub struct calcugator::MemoryClient<K: calcugator::Bucket>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::MemoryClient<K>
+pub fn calcugator::MemoryClient<K>::advance(&self, core::time::Duration) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::MemoryClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::MemoryClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::MemoryClient<K>::manual(fn(&K) -> calcugator::Charge) -> Self
+pub fn calcugator::MemoryClient<K>::new(fn(&K) -> calcugator::Charge) -> Self
+pub fn calcugator::MemoryClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>
+pub async fn calcugator::MemoryClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>
+pub async fn calcugator::MemoryClient<K>::reserve_one(&self, K, u64) -> core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>
+pub fn calcugator::MemoryClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub fn calcugator::MemoryClient<K>::usage(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
+pub fn calcugator::MemoryClient<K>::with_lease_ttl(self, core::time::Duration) -> core::result::Result<Self, calcugator::Error>
+pub fn calcugator::MemoryClient<K>::with_telemetry(self, calcugator::telemetry::Telemetry) -> Self
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::MemoryClient<K>
+pub const calcugator::MemoryClient<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::MemoryClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaClient<K> for calcugator::MemoryClient<K>
+pub fn calcugator::MemoryClient<K>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::MemoryClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::MemoryClient<K>::reserve_one(&self, K, u64) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>> + core::marker::Send
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::MemoryClient<K>
+pub async fn calcugator::MemoryClient<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+pub struct calcugator::MemoryStore<K: calcugator::Bucket>
+impl<K: calcugator::Bucket> calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::advance(&self, core::time::Duration) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::usage(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::with_telemetry(self, calcugator::telemetry::Telemetry) -> Self
+impl<K: calcugator::Bucket> calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::settle_now(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::sweep_now(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::leases::MemoryStore<K>
+pub const calcugator::leases::MemoryStore<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::leases::MemoryStore<K>
+pub async fn calcugator::leases::MemoryStore<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::leases::MemoryStore<K>::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::leases::MemoryStore<K>::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::Bucket> core::default::Default for calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::default() -> Self
+pub struct calcugator::PayerReport
+pub calcugator::PayerReport::next_expiry_ms: core::option::Option<u64>
+pub calcugator::PayerReport::refill_per_sec: core::option::Option<u64>
+pub calcugator::PayerReport::reset_at_ms: core::option::Option<u64>
+pub calcugator::PayerReport::revision: core::option::Option<u64>
+pub calcugator::PayerReport::usage: calcugator::Usage
+impl calcugator::PayerReport
+pub fn calcugator::PayerReport::availability(&self) -> calcugator::Availability
+impl core::clone::Clone for calcugator::PayerReport
+pub fn calcugator::PayerReport::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::PayerReport
+impl core::cmp::PartialEq for calcugator::PayerReport
+pub fn calcugator::PayerReport::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::PayerReport
+pub fn calcugator::PayerReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::PayerReport
+impl core::marker::StructuralPartialEq for calcugator::PayerReport
+pub struct calcugator::QuotaReport<K>
+pub calcugator::QuotaReport::as_of_ms: u64
+pub calcugator::QuotaReport::payers: alloc::collections::btree::map::BTreeMap<K, calcugator::PayerReport>
+impl<K: core::clone::Clone> core::clone::Clone for calcugator::QuotaReport<K>
+pub fn calcugator::QuotaReport<K>::clone(&self) -> Self
+impl<K: core::cmp::Eq> core::cmp::Eq for calcugator::QuotaReport<K>
+impl<K: core::cmp::PartialEq> core::cmp::PartialEq for calcugator::QuotaReport<K>
+pub fn calcugator::QuotaReport<K>::eq(&self, &Self) -> bool
+impl<K: core::cmp::PartialEq> core::marker::StructuralPartialEq for calcugator::QuotaReport<K>
+impl<K: core::fmt::Debug> core::fmt::Debug for calcugator::QuotaReport<K>
+pub fn calcugator::QuotaReport<K>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct calcugator::Reservation<K, const N: usize>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static, const N: usize> calcugator::Reservation<K, N>
+pub fn calcugator::Reservation<K, N>::attach(&mut self, calcugator::leases::Lease<K>) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::Reservation<K, N>::dispatch(&self, [u64; N]) -> core::result::Result<calcugator::Dispatch<'_, N>, calcugator::Error>
+pub fn calcugator::Reservation<K, N>::new(calcugator::leases::Lease<K>, [u64; N], core::time::Duration, fn(&K) -> calcugator::Charge) -> core::result::Result<Self, calcugator::Error>
+impl<K, const N: usize> core::ops::drop::Drop for calcugator::Reservation<K, N>
+pub fn calcugator::Reservation<K, N>::drop(&mut self)
+pub struct calcugator::Telemetry(_)
+impl calcugator::telemetry::Telemetry
+pub fn calcugator::telemetry::Telemetry::channel(core::num::nonzero::NonZeroUsize) -> (Self, std::sync::mpsc::Receiver<calcugator::telemetry::Event>)
+pub fn calcugator::telemetry::Telemetry::dropped(&self) -> u64
+impl core::clone::Clone for calcugator::telemetry::Telemetry
+pub fn calcugator::telemetry::Telemetry::clone(&self) -> Self
+impl core::default::Default for calcugator::telemetry::Telemetry
+pub fn calcugator::telemetry::Telemetry::default() -> Self
+pub trait calcugator::Bucket: core::cmp::Ord + core::clone::Clone
+pub fn calcugator::Bucket::policy(&self) -> calcugator::Policy
+pub trait calcugator::QuotaAdmin<K>: core::marker::Send + core::marker::Sync
+pub const calcugator::QuotaAdmin::CAPABILITIES: calcugator::Capabilities
+pub fn calcugator::QuotaAdmin::close_allowance(&self, K) -> impl core::future::future::Future<Output = core::result::Result<(), calcugator::Error>> + core::marker::Send
+pub fn calcugator::QuotaAdmin::create_grant(&self, K) -> impl core::future::future::Future<Output = core::result::Result<(), calcugator::Error>> + core::marker::Send
+pub fn calcugator::QuotaAdmin::publish(&self, K, calcugator::BucketConfig) -> impl core::future::future::Future<Output = core::result::Result<(), calcugator::Error>> + core::marker::Send
+pub fn calcugator::QuotaAdmin::retire_allowance(&self, &K) -> impl core::future::future::Future<Output = core::result::Result<bool, calcugator::Error>> + core::marker::Send
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::MemoryClient<K>
+pub const calcugator::MemoryClient<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::MemoryClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::leases::MemoryStore<K>
+pub const calcugator::leases::MemoryStore<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::redis::RedisClient<K>
+pub const calcugator::redis::RedisClient<K>::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::redis::RedisClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::redis::RedisStore
+pub const calcugator::redis::RedisStore::CAPABILITIES: calcugator::Capabilities
+pub async fn calcugator::redis::RedisStore::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub trait calcugator::QuotaClient<K: calcugator::Bucket>: core::marker::Send + core::marker::Sync
+pub fn calcugator::QuotaClient::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::QuotaClient::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::QuotaClient::reserve_one(&self, K, u64) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>> + core::marker::Send
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaClient<K> for calcugator::MemoryClient<K>
+pub fn calcugator::MemoryClient<K>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::MemoryClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::MemoryClient<K>::reserve_one(&self, K, u64) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>> + core::marker::Send
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaClient<K> for calcugator::redis::RedisClient<K>
+pub fn calcugator::redis::RedisClient<K>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::redis::RedisClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::redis::RedisClient<K>::reserve_one(&self, K, u64) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>> + core::marker::Send
+pub trait calcugator::QuotaReporter<K>: core::marker::Send + core::marker::Sync
+pub fn calcugator::QuotaReporter::report(&self, &[K]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>> + core::marker::Send
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::MemoryClient<K>
+pub async fn calcugator::MemoryClient<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::leases::MemoryStore<K>
+pub async fn calcugator::leases::MemoryStore<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisClient<K>
+pub async fn calcugator::redis::RedisClient<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisStore
+pub async fn calcugator::redis::RedisStore::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+pub trait calcugator::QuotaStore<K>: core::marker::Send + core::marker::Sync
+pub fn calcugator::QuotaStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub fn calcugator::QuotaStore::reserve(&self, &calcugator::leases::Request<K>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>> + core::marker::Send
+pub fn calcugator::QuotaStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> impl core::future::future::Future<Output = core::result::Result<calcugator::leases::Outcome, calcugator::Error>> + core::marker::Send
+pub fn calcugator::QuotaStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> impl core::future::future::Future<Output = core::result::Result<usize, calcugator::Error>> + core::marker::Send
+impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::leases::MemoryStore<K>
+pub fn calcugator::leases::MemoryStore<K>::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::leases::MemoryStore<K>::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::leases::MemoryStore<K>::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::redis::RedisStore
+pub fn calcugator::redis::RedisStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::redis::RedisStore::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::redis::RedisStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::redis::RedisStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>

@@ -124,7 +124,7 @@ fn idle_allowances() {
     for count in [1_000, 100_000, 1_000_000] {
         let client = MemoryClient::manual(|_| Charge::Meter(0));
         for id in 0..count {
-            let hold = block_on(client.reserve_one(Customer(id), [1])).unwrap();
+            let hold = block_on(client.reserve_one(Customer(id), 1)).unwrap();
             hold.dispatch([1]).unwrap();
         }
         measure(
@@ -133,12 +133,12 @@ fn idle_allowances() {
             || {
                 let start = Instant::now();
                 client.advance(Duration::from_secs(1)).unwrap();
-                drop(block_on(client.reserve_one(Customer(count), [1])).unwrap());
+                drop(block_on(client.reserve_one(Customer(count), 1)).unwrap());
                 start.elapsed()
             },
         );
-        assert_eq!(client.available(&Customer(0)), 99);
-        assert_eq!(client.available(&Customer(count)), 100);
+        assert_eq!(client.usage(&Customer(0)).unwrap().available(), 99);
+        assert_eq!(client.usage(&Customer(count)).unwrap().available(), 100);
     }
 }
 
@@ -157,7 +157,7 @@ fn memory_accounting() {
                     }
                 }
                 let elapsed = start.elapsed();
-                assert_eq!(client.available(&Payer(0)), 100_000);
+                assert_eq!(client.usage(&Payer(0)).unwrap().available(), 100_000);
                 elapsed
             });
         }
@@ -273,7 +273,7 @@ fn contention() {
                 });
                 for (client, first) in assignments {
                     for i in first..first + 4 {
-                        assert_eq!(client.available(&Payer(i)), 100_000);
+                        assert_eq!(client.usage(&Payer(i)).unwrap().available(), 100_000);
                     }
                 }
                 elapsed
@@ -383,9 +383,10 @@ mod remote {
                     drop(hold);
                     tokio::time::timeout(Duration::from_secs(2), async {
                         while store
-                            .available(&Payer(if index == 2 { 4 } else { 0 }))
+                            .usage(&Payer(if index == 2 { 4 } else { 0 }))
                             .await
                             .unwrap()
+                            .available()
                             != 100_000
                         {
                             tokio::task::yield_now().await;

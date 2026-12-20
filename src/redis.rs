@@ -3,8 +3,8 @@ mod client;
 pub use client::{RedisClient, SettlementTiming};
 
 use crate::{
-    Bucket, BucketConfig, Capabilities, Charge, Recovery, ReserveError,
-    leases::{Error, Outcome, QuotaStore, REPLAY_WINDOW, Request, ReservationId, Status},
+    Bucket, BucketConfig, Capabilities, Charge, Error, Recovery, ReserveError,
+    leases::{Outcome, QuotaStore, REPLAY_WINDOW, Request, ReservationId, Status},
 };
 use redis::{Client, Script, aio::MultiplexedConnection};
 use std::{
@@ -266,15 +266,6 @@ impl RedisStore {
             }),
             _ => Err(Error::Backend),
         }
-    }
-
-    /// Inspect free capacity using the store clock.
-    ///
-    /// # Errors
-    /// Returns an error on invalid limits or a failed Redis call.
-    pub async fn available<K: RedisKey + Sync>(&self, key: &K) -> Result<u64, Error> {
-        let payload = encode(&BTreeMap::from([(key.clone(), 0)]), &BTreeMap::new())?;
-        Ok(self.call(["available", "", "", "", &payload, ""]).await?.1)
     }
 
     async fn apply<K: RedisKey + Sync>(

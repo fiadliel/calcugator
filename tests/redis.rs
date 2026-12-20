@@ -1,8 +1,8 @@
 //! Real Redis contract checks. Each test uses a unique namespace.
 #![cfg(feature = "redis")]
 use calcugator::{
-    Bucket, Recovery, ReserveError,
-    leases::{Error, MemoryStore, Outcome, QuotaStore, Request, ReservationId, Status},
+    Bucket, Error, Recovery, ReserveError,
+    leases::{MemoryStore, Outcome, QuotaStore, Request, ReservationId, Status},
     redis::{RedisKey, RedisStore},
 };
 use std::{
@@ -163,7 +163,10 @@ async fn identical_replay_and_settlement_trace() {
     trace(&manual, id).await;
     trace(&redis, id).await;
     for key in [Key(0), Key(1), Key(2)] {
-        assert_eq!(manual.available(&key), other.available(&key).await.unwrap());
+        assert_eq!(
+            manual.usage(&key).unwrap().available(),
+            other.usage(&key).await.unwrap().available()
+        );
     }
 }
 
@@ -200,8 +203,8 @@ async fn expiry_and_eviction_match_manual_store() {
         assert_eq!(manual.sweep(one).await.unwrap(), 1);
         assert_eq!(other.sweep(one).await.unwrap(), 1);
         assert_eq!(
-            manual.available(&Key(0)),
-            redis.available(&Key(0)).await.unwrap()
+            manual.usage(&Key(0)).unwrap().available(),
+            redis.usage(&Key(0)).await.unwrap().available()
         );
     }
     assert!(matches!(
@@ -226,7 +229,7 @@ async fn concurrent_clients_cannot_overdraw_or_refill_live_work() {
         (Ok(Status::Open { .. }), Err(ReserveError::Denied { .. }))
             | (Err(ReserveError::Denied { .. }), Ok(Status::Open { .. }))
     ));
-    assert_eq!(a.available(&Key(0)).await.unwrap(), 2);
+    assert_eq!(a.usage(&Key(0)).await.unwrap().available(), 2);
     let req = Request {
         configs: BTreeMap::new(),
         id: a.issue(3).await.unwrap(),
@@ -235,13 +238,13 @@ async fn concurrent_clients_cannot_overdraw_or_refill_live_work() {
     };
     assert!(matches!(a.reserve(&req).await, Ok(Status::Open { .. })));
     tokio::time::sleep(Duration::from_millis(1050)).await;
-    assert_eq!(b.available(&Key(3)).await.unwrap(), 0);
+    assert_eq!(b.usage(&Key(3)).await.unwrap().available(), 0);
     assert_eq!(
         b.settle(&req, &req.amounts).await.unwrap(),
         Outcome::Settled
     );
     tokio::time::sleep(Duration::from_millis(1050)).await;
-    assert!(a.available(&Key(3)).await.unwrap() >= 1);
+    assert!(a.usage(&Key(3)).await.unwrap().available() >= 1);
 }
 
 #[tokio::test]
@@ -289,8 +292,8 @@ async fn mixed_trace_agrees_after_each_operation() {
         }
         for key in [Key(0), Key(1), Key(2)] {
             assert_eq!(
-                manual.available(&key),
-                peer.available(&key).await.unwrap(),
+                manual.usage(&key).unwrap().available(),
+                peer.usage(&key).await.unwrap().available(),
                 "step {step}"
             );
         }
@@ -339,7 +342,7 @@ async fn orphan_deadline_does_not_block_the_next_expiry() {
     for expected in [1, 1, 0] {
         assert_eq!(store.sweep(NonZeroUsize::MIN).await.unwrap(), expected);
     }
-    assert_eq!(store.available(&Key(0)).await.unwrap(), 2);
+    assert_eq!(store.usage(&Key(0)).await.unwrap().available(), 2);
 }
 
 #[tokio::test]
@@ -423,8 +426,8 @@ async fn sweep_reclaims_idle_payers_in_bounded_batches_and_protects_new_holds() 
             .unwrap();
         assert_eq!(fields, remaining);
     }
-    assert_eq!(store.available(&Key(5)).await.unwrap(), 3);
-    assert_eq!(store.available(&Key(1)).await.unwrap(), 0);
+    assert_eq!(store.usage(&Key(5)).await.unwrap().available(), 3);
+    assert_eq!(store.usage(&Key(1)).await.unwrap().available(), 0);
     assert_eq!(
         store.settle(&live, &live.amounts).await.unwrap(),
         Outcome::Settled
@@ -468,9 +471,9 @@ async fn expired_slots_take_priority_over_earlier_window_cleanup_and_receipts() 
         Ok(Status::Open { .. })
     ));
     tick(61_000).await;
-    assert_eq!(store.available(&Key(7)).await.unwrap(), 0);
+    assert_eq!(store.usage(&Key(7)).await.unwrap().available(), 0);
     assert_eq!(store.sweep(NonZeroUsize::MIN).await.unwrap(), 1);
-    assert_eq!(store.available(&Key(7)).await.unwrap(), 1);
+    assert_eq!(store.usage(&Key(7)).await.unwrap().available(), 1);
     assert_eq!(
         store.sweep(NonZeroUsize::new(32).unwrap()).await.unwrap(),
         9
@@ -643,7 +646,8 @@ async fn revisions_preserve_debt_replay_and_idle_configuration() {
     set_time(5000).await;
     memory.advance(Duration::from_secs(3)).unwrap();
     assert_eq!(store.sweep(NonZeroUsize::MIN).await.unwrap(), 1);
-    assert_eq!(store.available(&key).await.unwrap(), memory.available(&key));
+    let balance = store.usage(&key).await.unwrap();
+    assert_eq!(balance, memory.usage(&key).unwrap());
     let mut stale = next.clone();
     stale.id = probe.id;
     stale.amounts.insert(Key(0), 1);
@@ -654,7 +658,7 @@ async fn revisions_preserve_debt_replay_and_idle_configuration() {
             ..
         })
     ));
-    assert_eq!(store.available(&Key(0)).await.unwrap(), 4);
+    assert_eq!(store.usage(&Key(0)).await.unwrap().available(), 4);
     assert_eq!(
         store.reserve(&probe).await.unwrap(),
         memory.reserve(&probe).await.unwrap()
@@ -725,7 +729,7 @@ async fn redis_client_keeps_admission_mapping_across_publication() {
         charge: Charge::Meter(0),
     };
     client.publish(Key(0), plan).await.unwrap();
-    let Err(stale) = client.reserve_one(Key(0), [1]).await else {
+    let Err(stale) = client.reserve_one(Key(0), 1).await else {
         panic!("expected revision mismatch")
     };
     assert_eq!(stale.recovery(), Some(Recovery::RefreshPlan));
@@ -754,11 +758,12 @@ async fn redis_client_keeps_admission_mapping_across_publication() {
     tokio::time::timeout(Duration::from_secs(2), drain)
         .await
         .unwrap();
-    assert_eq!(peer.available(&Key(0)).await.unwrap(), 1);
-    let Err(closed) = client.reserve_one(Key(1), [1]).await else {
+    assert_eq!(peer.usage(&Key(0)).await.unwrap().available(), 1);
+    let Err(closed) = client.reserve_one(Key(1), 1).await else {
         panic!("admitted after shutdown")
     };
-    assert_eq!(closed.recovery(), Some(Recovery::Backoff));
+    assert_eq!(closed, ReserveError::Failed(Error::ClientClosed));
+    assert_eq!(closed.recovery(), None);
     client.shutdown().await;
 }
 
@@ -827,4 +832,36 @@ async fn protocol_reservation_and_live_usage() {
     assert_eq!(store.usage(&Key(7)).await.unwrap().available(), 1);
     store.close_allowance(Key(0)).await.unwrap();
     assert_eq!(store.usage(&Key(0)).await.unwrap(), Usage::Blocked);
+}
+
+#[tokio::test]
+async fn invalid_client_requests_never_contact_redis() {
+    use calcugator::{
+        Charge,
+        redis::{RedisClient, RedisConfig},
+    };
+    let store = RedisStore::new(RedisConfig {
+        url: "redis://127.0.0.1:1/",
+        namespace: "preflight",
+    })
+    .unwrap();
+    let client = RedisClient::new(
+        std::sync::Arc::new(store),
+        Duration::from_secs(2),
+        |_: &Key| Charge::Meter(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        client.reserve_one(Key(0), 1).await,
+        Err(ReserveError::Failed(Error::InvalidMapping))
+    ));
+    assert!(matches!(
+        client.lease(BTreeMap::new()).await,
+        Err(ReserveError::Failed(Error::InvalidBucket))
+    ));
+    client.shutdown().await;
+    assert!(matches!(
+        client.lease(BTreeMap::from([(Key(0), 1)])).await,
+        Err(ReserveError::Failed(Error::ClientClosed))
+    ));
 }

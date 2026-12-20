@@ -48,11 +48,19 @@ the operation.
 | `MemoryClient::manual` | `advance` moves both the store and dispatch clocks and sweeps up to 256 records. | Same as the automatic client. |
 | `redis::RedisClient::new` | Uses Redis time. Schedule `RedisStore::sweep` independently. | Spawns a Tokio task with two attempts of up to 350 ms each within 800 ms. |
 
-Both clients support `reserve_one(key, [amount])` for one bucket and one
+Both clients support `reserve_one(key, amount)` for one bucket and one
 resource. The amount sets both the bucket debit and the dispatch limit.
 Use `Charge::Meter(0)` to refund unused units or `Charge::Fixed` to report
 the whole debit. For multiple buckets, use one `reserve` call so a denial
 leaves all balances unchanged.
+
+Supply at least one payer. Empty requests return `Error::InvalidBucket`.
+A payer with a zero debit still participates in closure and plan checks.
+Both clients check meter indices and debit amounts against the resource
+limits before acquiring capacity. A mismatch returns
+`ReserveError::Failed(Error::InvalidMapping)` without a store call.
+Supply the expected plan to override the default mapping. The store
+checks its revision only after the mapping passes local validation.
 
 All clients reserve a 100 ms dispatch margin. Set the memory lease lifetime
 with `MemoryClient::new(charge).with_lease_ttl(duration)?` or the same method
@@ -314,7 +322,7 @@ You choose the resource order and use it in every array. With
 | `Reservation::new` | Binds the first lease to resource limits, a dispatch margin, and a function that assigns each payer a charge. |
 | `Charge::Meter(i)` | Charges the usage at index `i`. Each payer on that meter must reserve exactly `limits[i]`. |
 | `Charge::Fixed` | Reports the full debit even when the operation dispatches no work. The bucket policy determines when capacity returns. |
-| `attach` | Adds a lease before dispatch. Each store reserves and settles independently. |
+| `attach` | Adds a lease before dispatch. After the first successful dispatch, even a fully refunded one, it returns `Error::AlreadyDispatched` and submits zero usage for the new lease. |
 | `dispatch` | Debits every resource together. Returns `Error::BudgetExceeded` if any limit would be exceeded or `Error::Closed` if any lease has at most the dispatch margin left. |
 | `Dispatch::finish` | Refunds the difference between the dispatch maximum and confirmed usage. An overrun in any resource returns `Error::BudgetExceeded` and retains every maximum for that dispatch. |
 
@@ -322,6 +330,12 @@ Dropping a dispatch ticket retains the dispatch maximum. Dropping the
 reservation submits one usage report per lease. A lease dropped on its
 own reports maximum usage. Close handlers must
 never panic or block on network I/O.
+
+`Lease::settle` checks the usage function locally. If any amount exceeds
+its maximum, the handler receives full debits for all payers and the
+caller receives `Error::InvalidUsage`. Success means the handler received
+a `leases::SettlementReport`. Its `send` method returns the store outcome.
+Each attached lease settles independently.
 
 ## Lease protocol
 
@@ -343,8 +357,9 @@ work. The store controls the clock.
 
 If a reply is lost, retry with the same ID and payload. A replay never
 authorizes a second dispatch. `Lease::acquire` retries one ambiguous
-reservation. `Lease::remaining()` measures time from the local start of
-the successful request. After expiry and before the replay cutoff,
+reservation. For a remote store, `Lease::remaining()` measures elapsed
+time from the local start of the successful request. For `MemoryStore`
+it follows the manual clock. After expiry and before the replay cutoff,
 settlement returns `Outcome::Expired` even before the next sweep. At the
 cutoff, the store rejects the ID with `Error::OutsideWindow`.
 
@@ -379,8 +394,9 @@ each admission attempt can remove four more. Sliding counters use a
 separate expiry index with the same cleanup budget. A cleanup backlog cannot
 delay a refill or reset. Partially spent allowances stay in memory until retirement.
 
-`MemoryClient::available` reads the balance at the last clock update. It
-doesn't advance time or sweep expired holds.
+Use `client.usage(&key)?.available()` to refresh the automatic clock and
+read free capacity. Propagate read errors so a store failure stays
+distinguishable from an exhausted budget.
 
 The high-level `MemoryClient` keeps no terminal receipts. Each hold has a
 unique local ticket, even when several share a deadline. The client
@@ -389,9 +405,11 @@ receipts for a transport, use the low-level `MemoryStore`.
 
 `MemoryStore` uses a clock you advance. Call `advance` once per elapsed
 interval across the whole store to apply refill. Call `sweep_now` to
-reclaim expired holds and receipts. Keep the clock aligned with real
-time when using `Lease::remaining()`. Restarting the process clears all
-balances and receipts.
+reclaim expired holds and receipts. Leases acquired from `MemoryStore`
+follow its manual clock. Advancing to the deadline stops dispatch even
+before a sweep. A custom manual store must implement
+`QuotaStore::local_remaining` to provide the same guarantee. Restarting
+the process clears all balances and receipts.
 
 ## Replay window
 
@@ -444,7 +462,9 @@ After stopping incoming requests, drop the reservations and await
 `client.shutdown()` before stopping Tokio. It closes admission and waits
 for outstanding acquisition, lease and settlement work. Bound the wait
 with `tokio::time::timeout` if a request might retain a lease indefinitely.
-Cancelling the wait leaves admission closed. A completed drain doesn't
+Cancelling the wait leaves admission closed. Further admissions return
+`Error::ClientClosed` without a retry hint. An expired lease still returns
+`Error::Closed` on dispatch. A completed drain doesn't
 guarantee delivery. Enable [best-effort telemetry](telemetry.md) to
 monitor `settled`, `expired` and `settlement_unconfirmed` events.
 Expiry still applies the bucket policy if a report never arrives.

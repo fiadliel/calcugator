@@ -173,7 +173,7 @@ async fn memory_grants() {
             store.advance(Duration::from_millis(ms - last)).unwrap();
             last = ms;
         },
-        async |key| store.available(&key),
+        async |key| store.usage(&key).unwrap().available(),
     )
     .await;
 }
@@ -225,7 +225,7 @@ async fn redis_grants() {
     };
     tick(0).await;
     trace(&store, start, tick, async |key| {
-        store.available(&key).await.unwrap()
+        store.usage(&key).await.unwrap().available()
     })
     .await;
     let recovered = RedisStore::new(config).unwrap();

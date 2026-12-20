@@ -3,6 +3,19 @@
   "epoch_ms": 4102444800000,
   "scenarios": [
     {
+      "name": "A reservation requires at least one payer",
+      "payers": {"credits":{"allowance":10}},
+      "requests": {
+        "empty":{"nonce":1,"ttl_ms":5000,"amounts":{}},
+        "valid":{"nonce":1,"ttl_ms":5000,"amounts":{"credits":1}}
+      },
+      "steps": [
+        [{"reserve":"empty"},"invalid_bucket"],
+        [{"settle":["empty",{}]},"invalid_bucket"],
+        [{"reserve":"valid"},{"open_ms":5000}]
+      ]
+    },
+    {
       "name": "Atomic denial, partial refund and immutable receipts",
       "telemetry":{
         "settlement_rejected":4, "attempt.reserve":7, "attempt.settle":6, "reserved":2, "settled":1, "refunded":1,

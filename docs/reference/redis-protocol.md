@@ -107,7 +107,9 @@ The `usage` operation returns four elements in one atomic read. See
 
 ## Payer rows
 
-Send a UTF-8 JSON array of arrays, even for one payer. Use compact JSON
+Reject empty payer sets in the binding before sending a reserve or
+settle operation. Return `invalid_bucket`. Send a UTF-8 JSON array of
+arrays, even for one payer. Use compact JSON
 without spaces or optional escapes. For Python's JSON encoder, use
 `ensure_ascii=False` and `separators=(",", ":")`. Preserve the exact bytes
 for retries. Rust uses the payer type's `Ord` order, which can differ from

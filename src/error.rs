@@ -88,6 +88,12 @@ pub enum Error {
     AllowanceClosed,
     /// A dispatch or usage report exceeded its reserved maximum.
     BudgetExceeded,
+    /// A metered debit does not match its resource limit or references a missing meter.
+    InvalidMapping,
+    /// Attachment is only allowed before the first successful dispatch.
+    AlreadyDispatched,
+    /// Admission has permanently stopped on this client.
+    ClientClosed,
     /// Invalid local accounting or a poisoned lock.
     Internal,
     /// Backend failure, possibly after committing the change.
@@ -117,6 +123,9 @@ impl std::fmt::Display for Error {
         f.write_str(match self {
             Self::AllowanceClosed => "Allowance permanently closed",
             Self::BudgetExceeded => "Resource allowance exceeded",
+            Self::InvalidMapping => "Meter and reservation limits do not match",
+            Self::AlreadyDispatched => "Reservation has already dispatched work",
+            Self::ClientClosed => "Quota client has shut down",
             Self::Internal => "Quota accounting unavailable",
             Self::Unavailable => "Quota store unavailable",
             Self::Backend => "Quota backend rejected the operation",

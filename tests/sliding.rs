@@ -57,17 +57,17 @@ async fn expiry_uses_admission_time_with_subsecond_boundaries() {
             held: CAPACITY,
         }
     );
-    assert_eq!(store.available(&Exact), 0);
+    assert_eq!(store.usage(&Exact).unwrap().available(), 0);
     store.advance(Duration::from_nanos(1)).unwrap();
-    assert_eq!(store.available(&Exact), CAPACITY);
-    let next = store.reserve_one(Exact, [CAPACITY]).await.unwrap();
-    assert_eq!(store.available(&Rotating(10)), 0);
+    assert_eq!(store.usage(&Exact).unwrap().available(), CAPACITY);
+    let next = store.reserve_one(Exact, CAPACITY).await.unwrap();
+    assert_eq!(store.usage(&Rotating(10)).unwrap().available(), 0);
     store.advance(Duration::from_nanos(999_999_999)).unwrap();
-    assert_eq!(store.available(&Rotating(10)), CAPACITY);
-    let other = store.reserve_one(Rotating(10), [CAPACITY]).await.unwrap();
+    assert_eq!(store.usage(&Rotating(10)).unwrap().available(), CAPACITY);
+    let other = store.reserve_one(Rotating(10), CAPACITY).await.unwrap();
     drop(old);
-    assert_eq!(store.available(&Exact), 0);
-    assert_eq!(store.available(&Rotating(10)), 0);
+    assert_eq!(store.usage(&Exact).unwrap().available(), 0);
+    assert_eq!(store.usage(&Rotating(10)).unwrap().available(), 0);
     drop((next, other));
 }
 
@@ -76,16 +76,16 @@ async fn partial_refunds_share_a_slice_and_retry_waits_for_enough_units() {
     for key in [Exact, Rotating(5)] {
         let store = client();
         store.advance(Duration::from_millis(100)).unwrap();
-        let first = store.reserve_one(key, [10]).await.unwrap();
+        let first = store.reserve_one(key, 10).await.unwrap();
         store.advance(Duration::from_millis(100)).unwrap();
-        let second = store.reserve_one(key, [10]).await.unwrap();
+        let second = store.reserve_one(key, 10).await.unwrap();
         second.dispatch([7]).unwrap();
         drop(second);
         first.dispatch([5]).unwrap();
         drop(first);
-        assert_eq!(store.available(&key), 8);
+        assert_eq!(store.usage(&key).unwrap().available(), 8);
         store.advance(Duration::from_millis(3800)).unwrap();
-        let third = store.reserve_one(key, [8]).await.unwrap();
+        let third = store.reserve_one(key, 8).await.unwrap();
         third.dispatch([8]).unwrap();
         drop(third);
         for (requested, wait) in [(12, if key == Exact { 7 } else { 8 }), (13, 10)] {
@@ -102,10 +102,10 @@ async fn partial_refunds_share_a_slice_and_retry_waits_for_enough_units() {
                 error.recovery(),
                 Some(Recovery::RetryAfter { seconds: wait })
             );
-            assert_eq!(store.available(&Credits), CAPACITY);
+            assert_eq!(store.usage(&Credits).unwrap().available(), CAPACITY);
         }
         store.advance(Duration::from_secs(8)).unwrap();
-        assert_eq!(store.available(&key), 12);
+        assert_eq!(store.usage(&key).unwrap().available(), 12);
     }
 }
 
@@ -127,26 +127,26 @@ async fn replay_keeps_the_first_admission_timestamp_and_mixed_refunds_are_indepe
         ));
     }
     store.advance(Duration::from_secs(9)).unwrap();
-    assert_eq!(store.available(&Exact), 15);
+    assert_eq!(store.usage(&Exact).unwrap().available(), 15);
     store.advance(Duration::from_millis(500)).unwrap();
-    assert_eq!(store.available(&Exact), CAPACITY);
-    assert_eq!(store.available(&Rotating(5)), 15);
+    assert_eq!(store.usage(&Exact).unwrap().available(), CAPACITY);
+    assert_eq!(store.usage(&Rotating(5)).unwrap().available(), 15);
     let usage = BTreeMap::from([(Exact, 2), (Rotating(5), 2), (Credits, 2)]);
     for _ in 0..2 {
         assert_eq!(
             store.settle(&request, &usage).await.unwrap(),
             Outcome::Settled
         );
-        assert_eq!(store.available(&Exact), CAPACITY);
-        assert_eq!(store.available(&Rotating(5)), 18);
-        assert_eq!(store.available(&Credits), 18);
+        assert_eq!(store.usage(&Exact).unwrap().available(), CAPACITY);
+        assert_eq!(store.usage(&Rotating(5)).unwrap().available(), 18);
+        assert_eq!(store.usage(&Credits).unwrap().available(), 18);
     }
 }
 
 #[tokio::test]
 async fn lease_expiry_keeps_the_maximum_until_the_original_window_ends() {
     let store = client();
-    let old = store.reserve_one(Long, [CAPACITY]).await.unwrap();
+    let old = store.reserve_one(Long, CAPACITY).await.unwrap();
     store.advance(Duration::from_secs(60)).unwrap();
     drop(old);
     assert_eq!(
@@ -157,9 +157,9 @@ async fn lease_expiry_keeps_the_maximum_until_the_original_window_ends() {
             held: 0,
         }
     );
-    assert_eq!(store.available(&Long), 0);
+    assert_eq!(store.usage(&Long).unwrap().available(), 0);
     store.advance(Duration::from_secs(60)).unwrap();
-    assert_eq!(store.available(&Long), CAPACITY);
+    assert_eq!(store.usage(&Long).unwrap().available(), CAPACITY);
 }
 
 #[test]
@@ -186,10 +186,10 @@ fn compare_precision_on_identical_accepted_history() {
             now += step;
             history.retain(|&(at, _)| now - at < PERIOD);
             let remaining = CAPACITY - history.iter().map(|(_, n)| n).sum::<u64>();
-            assert_eq!(store.available(&Exact), remaining);
-            assert!(store.available(&rounded) <= remaining);
-            let exact = block_on(store.reserve_one(Exact, [maximum]));
-            let rotating = block_on(store.reserve_one(rounded, [maximum]));
+            assert_eq!(store.usage(&Exact).unwrap().available(), remaining);
+            assert!(store.usage(&rounded).unwrap().available() <= remaining);
+            let exact = block_on(store.reserve_one(Exact, maximum));
+            let rotating = block_on(store.reserve_one(rounded, maximum));
             assert_eq!(exact.is_ok(), maximum <= remaining);
             for error in [exact.as_ref().err(), rotating.as_ref().err()]
                 .into_iter()
@@ -235,7 +235,7 @@ impl calcugator::redis::RedisKey for Key {
 #[tokio::test]
 async fn redis_rejects_unsupported_precision_before_connecting() {
     use calcugator::{
-        leases::Error,
+        Error,
         redis::{RedisConfig, RedisStore},
     };
     let store = RedisStore::new(RedisConfig {
@@ -244,10 +244,7 @@ async fn redis_rejects_unsupported_precision_before_connecting() {
     })
     .unwrap();
     for key in [Exact, Rotating(3), Rotating(500)] {
-        assert!(matches!(
-            store.available(&key).await,
-            Err(Error::InvalidBucket)
-        ));
+        assert!(matches!(store.usage(&key).await, Err(Error::InvalidBucket)));
     }
 }
 
@@ -370,9 +367,6 @@ async fn rotating_redis_matches_memory_through_refunds_replay_and_expiry() {
         for payer in [key, Rotating(10)] {
             let snapshot = store.usage(&payer).await.unwrap();
             assert_eq!(snapshot, memory.usage(&payer).unwrap(), "step {step}");
-            let free = store.available(&payer).await.unwrap();
-            assert_eq!(free, memory.available(&payer), "step {step}");
-            assert_eq!(free, snapshot.available(), "step {step}");
         }
     }
     assert!(denied > 0);
