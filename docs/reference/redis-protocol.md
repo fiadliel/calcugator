@@ -1,0 +1,156 @@
+# Redis protocol for other languages
+
+This binding implements the [quota store contract 1.0](contract.md).
+Use the [conformance suite](../development/conformance.md) to check
+accounting behavior and the [wire example](#check-interoperability) to
+check Redis encoding.
+
+A trusted worker in any language can share a Calcugator namespace by
+running the [Lua script](../../src/leases.lua) on the same Redis primary.
+Use the same script revision across clients. This experimental protocol
+has no version negotiation. The `v1` key prefix identifies the storage
+layout and doesn't guarantee compatibility across releases.
+
+Agree on payer names, ordering, default policies, meter indices and units
+before sharing a namespace. Validate requests in the client. The script
+assumes trusted inputs and doesn't enforce every limit. Give untrusted
+callers an application API that checks their identity and limits.
+Follow the [Redis deployment requirements](quota.md#redis-requirements).
+
+## Script invocation
+
+Use Redis `EVAL` with the script source, key count `7`, seven keys, then
+seven arguments. You can also use `EVALSHA` with the same keys and arguments.
+For namespace `demo`, the keys in order are
+
+```text
+calcugator:{demo}:v1:buckets
+calcugator:{demo}:v1:records
+calcugator:{demo}:v1:deadlines
+calcugator:{demo}:v1:clock
+calcugator:{demo}:v1:cleanup
+calcugator:{demo}:v1:configs
+calcugator:{demo}:v1:refs
+```
+
+Send strings in all seven argument positions. A dash in the table means
+an empty string. Argument 7 is always `60000`, the replay window in
+milliseconds. Except for `usage`, the reply is an array of a string code and two integers
+`[code, value, index]`. Both integers default to zero.
+
+| 1. Operation | 2 | 3 | 4 | 5 | 6 | Success code and value |
+| --- | --- | --- | --- | --- | --- | --- |
+| `time` | – | – | – | – | – | `time`, store Unix milliseconds |
+| `reserve` | ID | issued ms | TTL ms | rows | – | `open`, remaining milliseconds |
+| `settle` | ID | issued ms | TTL ms | original rows | usage | `settled` |
+| `available` | – | – | – | default row | – | `available`, free units |
+| `usage` | – | – | – | default row | – | [Live usage](#live-usage) |
+| `publish` | – | – | – | plan row | default row | `published` |
+| `create_grant` | – | – | – | default row | – | `active` |
+| `close_allowance` | – | – | – | default row | – | `closed` |
+| `retire_allowance` | – | – | – | default row | – | `retired` or `pending` |
+| `sweep` | batch size | – | – | – | – | `swept`, records processed |
+
+Use batches of 1 to 256. Schedule sweeps independently of workers. If
+retirement returns `pending`, sweep and retry later. Administration can
+return `incompatible` for invalid transitions, `revision` for conflicting
+plans or `closed` for a blocked grant or allowance. See
+[plan changes](quota.md#tenant-plan-changes) and [grant rules](quota.md#session-grants).
+
+## Live usage
+
+The `usage` operation returns four elements in one atomic read. See
+[live quota usage](quota.md#live-quota-usage) for policy and cleanup rules.
+
+| Reply | Free units |
+| --- | --- |
+| `["balance", capacity, spent, held]` | `max(0, capacity - spent - held)` |
+| `["sliding", capacity, used, 0]` | `max(0, capacity - used)` |
+| `["blocked", 0, 0, 0]` | Zero. The payer is closed or the grant is missing. |
+
+## Payer rows
+
+Send a UTF-8 JSON array of arrays, even for one payer. Use compact JSON
+without spaces or optional escapes. For Python's JSON encoder, use
+`ensure_ascii=False` and `separators=(",", ":")`. Preserve the exact bytes
+for retries. Rust uses the payer type's `Ord` order, which can differ from
+lexical order of encoded names. Reject duplicate names.
+
+```json
+[["payer:0",4,0,2,"allowance",0,0,"",""],["payer:7",1,0,1,"concurrent",0,0,"",""]]
+```
+
+Each row contains, in order, the unique name string, capacity, refill rate,
+maximum debit, policy string, two policy parameters, revision string and
+charge string. Use unsigned decimal JSON integers for numeric fields.
+Capacity, rate, debit, periods in seconds and offsets fit in 32 bits.
+Only `token` uses a nonzero refill rate, measured in units per second.
+
+| Policy | Parameter 1 | Parameter 2 |
+| --- | --- | --- |
+| `allowance`, `concurrent`, `token` | 0 | 0 |
+| `grant` | Exclusive creation deadline in Unix ms, at most 99999999999999 | 0 |
+| `window` | Positive period in seconds | Offset in seconds |
+| `sliding` | Positive period in seconds | 1 to 256 slices of equal whole milliseconds |
+
+Default rows have empty revision and charge strings. Published plans use
+the unsigned 64-bit revision padded to 20 decimal digits and either
+`"fixed"` or a zero-based meter index as a decimal string. Use the expected
+plan for every published payer on reserve. For single-row administrative
+and inspection calls set the debit to zero.
+
+## Reservation ownership and replay
+
+1. Read `time`. Generate a unique unsigned 128-bit nonce. Join the issue
+   time padded to 20 decimal digits and nonce padded to 39 decimal digits
+   with a colon. Send issue time and TTL separately as unpadded decimal
+   strings. TTL ranges from 1 to 4294967295 ms.
+2. Reserve within 60000 ms of issuance. Only one worker owns the ID.
+   On a lost reply repeat the identical call. Only `open` permits dispatch.
+   Count remaining time from the monotonic start of that attempt and
+   leave a dispatch margin (100 ms in Rust). Never dispatch twice on replay.
+3. Enforce [resource limits](quota.md#reservation-lifecycle) locally.
+   Settle with a compact JSON array of final **payer** units in row order,
+   including zeros. Each amount must be between zero and its debit. Report
+   the maximum for fixed charges and count unfinished calls at their maxima.
+   For the example rows, one credit used and one fixed slot give `[1,1]`.
+4. Retry a lost settlement reply with identical arguments, including the
+   original payload and report bytes. Receipts expire at the later of
+   issuance plus 60000 ms and the lease deadline. Keep provider retries
+   separate from accounting retries.
+
+## Other reservation replies
+
+For denials, `index` identifies the decisive payer starting at 1. A denial
+creates no receipt. Zero means no payer applies.
+
+| Code | Meaning |
+| --- | --- |
+| `quota` | Wait for capacity if value is zero. Otherwise value estimates the delay in **seconds**. |
+| `capacity`, `depleted` | Reduce the request or obtain more quota, respectively. |
+| `revision`, `closed` | Refresh the plan or stop using the key, respectively. |
+| `settled`, `expired` | Terminal outcome. Expiry retains the maximum debit. |
+| `invalid` | Correct the usage report while the lease is open. |
+| `conflict` | The replay changed the payload, TTL or accepted report. |
+| `unknown` | Settlement has no matching receipt within the first-use window. |
+| `stale` | The ID is outside its valid time range. |
+
+Stop work on an unknown reply, script error or unresolved transport failure.
+A missing reply can hide a successful debit.
+
+## Check interoperability
+
+Use the [JSON test vector](../../spec/redis-reservation.json) in a fresh
+namespace. Prefix each key suffix as shown above. Replace `{issued}` with
+the result of `time` and `{issued20}` with the same number padded to 20
+digits. Use nonce 42 only in this isolated test.
+
+1. Send the `reserve` array as the seven arguments. Expect the exact
+   `reply` array. Replaying it returns `open` with at most 30000 ms left.
+2. Inspect `payer:0` with `usage`. Expect `["balance",4,0,2]`.
+3. Before expiry, change argument 1 to `settle` and argument 6 to the
+   `report` string. Expect `["settled",0,0]` on both delivery and replay.
+4. Check for `["balance",4,1,0]` on `payer:0` and one free slot on `payer:7`.
+
+The [Redis test source](../../tests/redis.rs) runs this exchange across
+raw script calls and the Rust store in `protocol_reservation_and_live_usage`.

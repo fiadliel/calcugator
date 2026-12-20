@@ -43,6 +43,13 @@ async fn expiry_uses_admission_time_with_subsecond_boundaries() {
     let both = BTreeMap::from([(Exact, CAPACITY), (Rotating(10), CAPACITY)]);
     let old = store.reserve(both, [CAPACITY]).await.unwrap();
     store.advance(Duration::from_nanos(9_999_999_999)).unwrap();
+    assert_eq!(
+        store.usage(&Exact).unwrap(),
+        calcugator::Usage::Sliding {
+            capacity: CAPACITY,
+            used: CAPACITY,
+        }
+    );
     assert_eq!(store.available(&Exact), 0);
     store.advance(Duration::from_nanos(1)).unwrap();
     assert_eq!(store.available(&Exact), CAPACITY);
@@ -346,11 +353,11 @@ async fn rotating_redis_matches_memory_through_refunds_replay_and_expiry() {
         store.sweep(limit).await.unwrap();
         memory.sweep(limit).await.unwrap();
         for payer in [key, Rotating(10)] {
-            assert_eq!(
-                store.available(&payer).await.unwrap(),
-                memory.available(&payer),
-                "step {step}"
-            );
+            let snapshot = store.usage(&payer).await.unwrap();
+            assert_eq!(snapshot, memory.usage(&payer).unwrap(), "step {step}");
+            let free = store.available(&payer).await.unwrap();
+            assert_eq!(free, memory.available(&payer), "step {step}");
+            assert_eq!(free, snapshot.available(), "step {step}");
         }
     }
     assert!(denied > 0);

@@ -1,0 +1,136 @@
+# Quota store contract 1.0
+
+A conforming store lets independent workers reserve several budgets
+atomically, report final usage once, and recover the outcome after losing
+a reply. This experimental contract defines the observable behavior of a
+shared **store**. A local client that never exposes reservation IDs can
+omit replay receipts, as `MemoryClient` does.
+
+## Compatibility
+
+Contract versions use `major.minor`. This document and the
+[portable scenarios](../../spec/conformance.json) define version `1.0`.
+Use the document for rules outside the tested examples. Record the version
+and tested revision when reporting conformance.
+
+- Increase the major version for changed accounting, deadlines, required
+  inputs, existing result meanings or any new mandatory behavior.
+- Minor versions can add optional operations or fields with defaults that
+  preserve previous behavior. Use them only when both sides support them.
+- Clarifications and new tests for existing rules can keep the same version.
+  Never silently change the meaning of an existing scenario.
+- Agree on a common version and backend capabilities before sharing state.
+  If versions are incompatible, isolate the stores and reconcile outstanding
+  work before moving balances. Never treat a new namespace as a migration.
+
+This version is independent of Rust crate releases, wire encodings and
+storage layouts. The [Redis binding](redis-protocol.md) specifies how to
+exchange calls and replies over Redis. It has no negotiation mechanism.
+Passing the [conformance suite](../development/conformance.md) checks
+semantics. Sharing a Redis namespace also requires matching script and
+encoding rules.
+
+## Data and clock
+
+A payer is a stable key with a default policy. All participants must agree
+on key identity, total order, units, policies and charge mappings. A plan
+contains an unsigned 64-bit revision, policy and charge mapping. Each
+payer appears at most once in a request.
+
+Use nonnegative integer units. For portability, keep capacity, refill
+rate and debits within 32 unsigned bits. Use whole-second positive
+window periods, and rotating sliding windows with 1 to 256 equal slices
+of whole milliseconds. The [capability table](quota.md#backend-capabilities)
+lists extensions. Reject unsupported limits before debiting.
+
+The store owns a nondecreasing clock. Use Unix milliseconds for portable
+timestamps. An ID pairs a store-issued timestamp with a unique unsigned
+128-bit nonce. Keep the pair unchanged on retry. One worker owns the ID.
+Never assign it to another operation. The request includes the ID, a
+lifetime of 1 to 4294967295 whole milliseconds, a maximum per payer and
+the expected plan for each published payer. Omit plans for static payers.
+
+## Operations
+
+Each operation must appear to take effect at one instant between invocation
+and response. Serialize all affected payers together with the receipt.
+Two concurrent reservations cannot both spend the last unit. There is no
+fairness requirement.
+
+| Operation | Required result |
+| --- | --- |
+| Issue time | Return the store clock. The caller supplies the nonce. |
+| Reserve | Hold every maximum or deny the entire request. Return `open` with remaining lifetime in ms, a terminal outcome on replay, a denial or an error. |
+| Settle | Submit the original request and final units for every payer, including zeros. Each amount must be at most its maximum. Return `settled`, `expired` or an error. |
+| Sweep | Process at most the positive batch limit of due holds, receipts and cleanup records. Return the count. Portable callers use at most 256. |
+| Usage | Return a coherent [live snapshot](quota.md#live-quota-usage) for one payer. A read grants no capacity. |
+| Publish | Apply one [plan revision](quota.md#tenant-plan-changes). An identical retry succeeds. Preserve prior spending, holds and receipt terms. |
+| Create grant | Activate a unique grant before its exclusive creation deadline. Retrying an active grant preserves its state even after the deadline. |
+| Close allowance | Block new work and publication immediately, including when closure precedes creation. Leave existing leases intact. |
+| Retire allowance | Return `pending` while receipts or a grant creation window pin the key. Otherwise return `retired` after closure and cleanup. Ordinary allowances retain a permanent marker. |
+
+Apply the [policy rules](quota.md#bucket-policies) at store time. Holds
+exclude capacity until settlement, cleanup or policy rollover. A valid
+settlement releases unused units. Concurrent slots return in full. Fixed
+and sliding windows attribute work to admission time. Sweep expiry charges
+the maximum and releases slots. Run sweeps even when workers stop.
+
+For live balances report capacity, spent and held separately. Sliding
+windows report capacity and combined usage. Clamp only free capacity to
+zero on a downgrade. A closed allowance or absent grant reports `blocked`.
+Follow the [grant identity and recovery rules](quota.md#session-grants)
+before deleting a marker.
+
+## Deadlines and replay
+
+1. Validate request shape and limits. For a new ID, require
+   `issued_ms <= now < issued_ms + 60000`. An unknown settlement inside
+   this interval returns `unknown`. A denial leaves no receipt.
+2. On first success set `deadline = admission_ms + ttl_ms` and
+   `cutoff = max(deadline, issued_ms + 60000)`. Keep the original terms.
+   At or after cutoff return `outside_window` even if cleanup hasn't run.
+3. Before cutoff, reject changed terms with `conflict`. For an accepted
+   settlement return `settled` on reserve or identical settlement replay.
+   A different report conflicts. Otherwise at or after the deadline return
+   `expired` even before a sweep. When deadline equals cutoff, cutoff wins.
+4. While open, a reserve replay returns `deadline - now`. An invalid
+   first report leaves the lease open for correction. Accept a valid
+   report once. Preserve the outcome through plan changes and closure.
+
+A timeout can hide a commit. Retry only the same request and report.
+Measure remaining time from the monotonic start of the successful attempt.
+Allow for delay and clock drift before dispatch. Never dispatch again just
+because a replay succeeded. Enforce [dispatch maxima](quota.md#reservation-lifecycle)
+at the provider. Redis and other asynchronous clients can have pending
+reports after the caller releases a reservation.
+
+## Result codes
+
+These are semantic names for adapters. A binding can use different
+representations. Return the decisive payer with a denial. Reject plans
+for absent payers first with `refresh_plan`. Otherwise use the first
+applicable row below. Within a row choose the first payer in agreed order,
+except that the longest delay wins for timed shortages.
+
+| Denial | Meaning |
+| --- | --- |
+| `allowance_closed` | Closed allowance or missing grant |
+| `refresh_plan` | Missing, unexpected or different plan |
+| `reduce_request` | Debit above capacity |
+| `request_quota` | Nonrefilling spending prevents admission |
+| `wait_for_capacity` | Outstanding holds must release capacity |
+| `retry_after` | Refill or a window boundary can cover the shortage. Include delay in whole seconds rounded up. |
+
+| Error | Meaning |
+| --- | --- |
+| `invalid_duration`, `invalid_bucket` | Unsupported lifetime or invalid payer, policy or transition |
+| `invalid_usage` | Incomplete, extra or out-of-range usage |
+| `revision_conflict` | Stale or conflicting publication, or settlement configuration for an absent payer |
+| `allowance_closed` | Creation or publication refused on a blocked key |
+| `unknown`, `outside_window`, `conflict` | Missing receipt, invalid ID time or changed replay, respectively |
+| `unavailable` | Transport or store failure with potentially unknown outcome |
+| `backend`, `internal` | Backend protocol or internal accounting failure. Stop and investigate. |
+
+Treat unexpected results as failures. Client-side dispatch may also fail
+with `closed` for insufficient lease time or `budget_exceeded` for a limit
+violation. Neither authorizes further work.

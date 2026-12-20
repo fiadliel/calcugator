@@ -280,11 +280,18 @@ if op == 'sweep' then
     end
     return {'swept',#due+#idle,0}
 end
-if op == 'available' then
+if op == 'available' or op == 'usage' then
     local p = cjson.decode(payload)[1]
     local plan, closed = published(p)
-    if closed or (p[5] == 'grant' and not plan) then return {'available',0,0} end
+    if closed or (p[5] == 'grant' and not plan) then
+        if op == 'usage' then return {'blocked',0,0,0} end
+        return {'available',0,0}
+    end
     local b = balance(plan or p)
+    if op == 'usage' then
+        if b.kind == 'sliding' then return {'sliding',b.cap,b.spent,0} end
+        return {'balance',b.cap,b.spent,b.held}
+    end
     return {'available',math.max(0,b.cap-b.held-b.spent),0}
 end
 local cutoff = tonumber(issued) + tonumber(window)

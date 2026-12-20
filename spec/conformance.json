@@ -1,0 +1,186 @@
+{
+  "contract": "1.0",
+  "epoch_ms": 4102444800000,
+  "scenarios": [
+    {
+      "name": "Atomic denial, partial refund and immutable receipts",
+      "payers": {"credits":{"allowance":10}, "slot":{"concurrent":1}},
+      "requests": {
+        "a":{"nonce":1,"ttl_ms":5000,"amounts":{"credits":6,"slot":1}},
+        "changed":{"nonce":1,"ttl_ms":5001,"amounts":{"credits":6,"slot":1}},
+        "b":{"nonce":2,"ttl_ms":5000,"amounts":{"credits":4,"slot":1}},
+        "large":{"nonce":3,"ttl_ms":5000,"amounts":{"credits":11,"slot":1}}
+      },
+      "steps": [
+        [{"settle":["a",{"credits":2,"slot":1}]},"unknown"],
+        [{"reserve":"a"},{"open_ms":5000}],
+        [{"advance":1},"advanced"],
+        [{"reserve":"a"},{"open_ms":4999}],
+        [{"reserve":"changed"},"conflict"],
+        [{"reserve":"large"},{"denied":"reduce_request","payer":"credits"}],
+        [{"reserve":"b"},{"denied":"wait_for_capacity","payer":"slot"}],
+        [{"settle":["a",{"credits":2}]},"invalid_usage"],
+        [{"settle":["a",{"credits":7,"slot":1}]},"invalid_usage"],
+        [{"usage":"credits"},{"capacity":10,"spent":0,"held":6,"free":4}],
+        [{"settle":["a",{"credits":2,"slot":1}]},"settled"],
+        [{"settle":["a",{"credits":2,"slot":1}]},"settled"],
+        [{"settle":["a",{"credits":1,"slot":1}]},"conflict"],
+        [{"reserve":"a"},"settled"],
+        [{"usage":"credits"},{"capacity":10,"spent":2,"held":0,"free":8}],
+        [{"usage":"slot"},{"capacity":1,"spent":0,"held":0,"free":1}],
+        [{"reserve":"b"},{"open_ms":5000}]
+      ]
+    },
+    {
+      "name": "Expiry wins at equality and cleanup releases slots",
+      "payers": {"credits":{"allowance":4}, "slot":{"concurrent":1}},
+      "requests": {
+        "a":{"nonce":1,"ttl_ms":100,"amounts":{"credits":4,"slot":1}},
+        "b":{"nonce":2,"ttl_ms":100,"amounts":{"credits":1}}
+      },
+      "steps": [
+        [{"reserve":"a"},{"open_ms":100}],
+        [{"advance":99},"advanced"],
+        [{"reserve":"a"},{"open_ms":1}],
+        [{"advance":1},"advanced"],
+        [{"settle":["a",{"credits":0,"slot":0}]},"expired"],
+        [{"usage":"slot"},{"capacity":1,"spent":0,"held":1,"free":0}],
+        [{"sweep":1},"swept"],
+        [{"usage":"slot"},{"capacity":1,"spent":0,"held":0,"free":1}],
+        [{"usage":"credits"},{"capacity":4,"spent":4,"held":0,"free":0}],
+        [{"reserve":"b"},{"denied":"request_quota","payer":"credits"}],
+        [{"reserve":"a"},"expired"],
+        [{"advance":59900},"advanced"],
+        [{"reserve":"a"},"outside_window"],
+        [{"sweep":1},"swept"],
+        [{"reserve":"a"},"outside_window"]
+      ]
+    },
+    {
+      "name": "First use and extended replay cutoff",
+      "payers":{"x":{"allowance":2}},
+      "requests":{
+        "future":{"nonce":1,"issued_ms":1,"ttl_ms":100,"amounts":{"x":1}},
+        "zero":{"nonce":2,"ttl_ms":0,"amounts":{"x":1}},
+        "long":{"nonce":3,"ttl_ms":70000,"amounts":{"x":1}},
+        "late":{"nonce":4,"ttl_ms":70000,"amounts":{"x":1}}
+      },
+      "steps":[
+        [{"reserve":"future"},"outside_window"],
+        [{"reserve":"zero"},"invalid_duration"],
+        [{"advance":59999},"advanced"],
+        [{"reserve":"long"},{"open_ms":70000}],
+        [{"advance":1},"advanced"],
+        [{"reserve":"late"},"outside_window"],
+        [{"reserve":"long"},{"open_ms":69999}],
+        [{"settle":["long",{"x":0}]},"settled"],
+        [{"advance":69999},"advanced"],
+        [{"reserve":"long"},"outside_window"]
+      ]
+    },
+    {
+      "name":"Two workers compete for one slot",
+      "payers":{"credits":{"allowance":9},"slot":{"concurrent":1}},
+      "requests":{
+        "a":{"nonce":1,"ttl_ms":500,"amounts":{"credits":4,"slot":1}},
+        "b":{"nonce":2,"ttl_ms":500,"amounts":{"credits":4,"slot":1}}
+      },
+      "steps":[
+        [{"race":["a","b"]},[{"open_ms":500},{"denied":"wait_for_capacity","payer":"slot"}]],
+        [{"usage":"credits"},{"capacity":9,"spent":0,"held":4,"free":5}],
+        [{"usage":"slot"},{"capacity":1,"spent":0,"held":1,"free":0}],
+        [{"advance":500},"advanced"],
+        [{"sweep":1},"swept"],
+        [{"usage":"credits"},{"capacity":9,"spent":4,"held":0,"free":5}]
+      ]
+    },
+    {
+      "name":"Plan changes preserve debt and original terms",
+      "payers":{"tenant":{"allowance":10}},
+      "plans":{
+        "first":{"revision":1,"policy":{"allowance":8}},
+        "small":{"revision":2,"policy":{"allowance":2}},
+        "other":{"revision":2,"policy":{"allowance":7}}
+      },
+      "requests":{
+        "old":{"nonce":1,"ttl_ms":3000,"amounts":{"tenant":6},"plans":{"tenant":"first"}},
+        "stale":{"nonce":2,"ttl_ms":3000,"amounts":{"tenant":1},"plans":{"tenant":"first"}},
+        "new":{"nonce":3,"ttl_ms":3000,"amounts":{"tenant":1},"plans":{"tenant":"small"}}
+      },
+      "steps":[
+        [{"publish":["tenant","first"]},"published"],
+        [{"publish":["tenant","first"]},"published"],
+        [{"reserve":"old"},{"open_ms":3000}],
+        [{"publish":["tenant","small"]},"published"],
+        [{"publish":["tenant","other"]},"revision_conflict"],
+        [{"publish":["tenant","first"]},"revision_conflict"],
+        [{"usage":"tenant"},{"capacity":2,"spent":0,"held":6,"free":0}],
+        [{"reserve":"stale"},{"denied":"refresh_plan","payer":"tenant"}],
+        [{"reserve":"old"},{"open_ms":3000}],
+        [{"settle":["old",{"tenant":3}]},"settled"],
+        [{"usage":"tenant"},{"capacity":2,"spent":3,"held":0,"free":0}],
+        [{"reserve":"new"},{"denied":"request_quota","payer":"tenant"}]
+      ]
+    },
+    {
+      "name":"Refill and fixed window rollover",
+      "payers":{"rate":{"token":{"capacity":6,"refill_per_sec":2}},"day":{"window":{"capacity":5,"period_secs":5,"offset_secs":0}}},
+      "requests":{
+        "a":{"nonce":1,"ttl_ms":9000,"amounts":{"rate":6,"day":5}},
+        "b":{"nonce":2,"ttl_ms":9000,"amounts":{"rate":6,"day":5}},
+        "c":{"nonce":3,"ttl_ms":9000,"amounts":{"rate":6}}
+      },
+      "steps":[
+        [{"reserve":"a"},{"open_ms":9000}],
+        [{"settle":["a",{"rate":5,"day":3}]},"settled"],
+        [{"reserve":"b"},{"denied":"retry_after","payer":"day","seconds":5}],
+        [{"reserve":"c"},{"denied":"retry_after","payer":"rate","seconds":3}],
+        [{"advance":1000},"advanced"],
+        [{"usage":"rate"},{"capacity":6,"spent":3,"held":0,"free":3}],
+        [{"advance":4000},"advanced"],
+        [{"reserve":"b"},{"open_ms":9000}],
+        [{"advance":5000},"advanced"],
+        [{"settle":["b",{"day":5,"rate":2}]},"settled"],
+        [{"usage":"day"},{"capacity":5,"spent":0,"held":0,"free":5}],
+        [{"usage":"rate"},{"capacity":6,"spent":2,"held":0,"free":4}]
+      ]
+    },
+    {
+      "name":"Rolling counter rounds admission up",
+      "payers":{"x":{"sliding":{"capacity":5,"period_secs":4,"slices":2}}},
+      "requests":{"a":{"nonce":1,"ttl_ms":9000,"amounts":{"x":5}}},
+      "steps":[
+        [{"advance":1},"advanced"],
+        [{"reserve":"a"},{"open_ms":9000}],
+        [{"usage":"x"},{"capacity":5,"used":5,"free":0}],
+        [{"settle":["a",{"x":3}]},"settled"],
+        [{"advance":5998},"advanced"],
+        [{"usage":"x"},{"capacity":5,"used":3,"free":2}],
+        [{"advance":1},"advanced"],
+        [{"usage":"x"},{"capacity":5,"used":0,"free":5}]
+      ]
+    },
+    {
+      "name":"Grant closure, pinned receipts and delayed creation",
+      "payers":{"session":{"grant":{"capacity":3,"create_before_ms":4102444801000}}},
+      "requests":{"a":{"nonce":1,"ttl_ms":5000,"amounts":{"session":2}},"b":{"nonce":2,"ttl_ms":5000,"amounts":{"session":1}}},
+      "steps":[
+        [{"usage":"session"},"blocked"],
+        [{"reserve":"a"},{"denied":"allowance_closed","payer":"session"}],
+        [{"create":"session"},"active"],
+        [{"reserve":"a"},{"open_ms":5000}],
+        [{"advance":1000},"advanced"],
+        [{"create":"session"},"active"],
+        [{"close":"session"},"closed"],
+        [{"reserve":"b"},{"denied":"allowance_closed","payer":"session"}],
+        [{"settle":["a",{"session":1}]},"settled"],
+        [{"retire":"session"},"pending"],
+        [{"advance":59000},"advanced"],
+        [{"sweep":32},"swept"],
+        [{"retire":"session"},"retired"],
+        [{"create":"session"},"allowance_closed"],
+        [{"usage":"session"},"blocked"]
+      ]
+    }
+  ]
+}

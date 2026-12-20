@@ -1,5 +1,14 @@
 # Test shared quota accounting
 
+Run Rust checks from the repository root with Rust 1.100 or later.
+For the model checks, set `TLA2TOOLS_JAR` to the absolute path of
+`tla2tools.jar` for TLC 2.19. Each model section starts in `spec/` unless
+it specifies another directory.
+
+Start with the [portable conformance suite](conformance.md) to check
+observable results on both stores. Use the traces and models below for
+implementation details and longer sequences.
+
 ## Compare the memory and Redis stores
 
 Start a disposable Redis instance on port 6379. From the repository root,
@@ -329,7 +338,7 @@ premature key loss and duplicate provider calls.
 ### Run the model and negative controls
 
 With TLC 2.19 and `TLA2TOOLS_JAR` pointing to `tla2tools.jar`, run from
-the workspace root.
+the repository root.
 
 ```sh
 cd spec

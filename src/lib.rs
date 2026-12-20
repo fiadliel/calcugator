@@ -1,5 +1,23 @@
-//! Atomic reservations across application-defined quota buckets.
-//! The application chooses payer keys, prices and how to split the final debit.
+//! Calcugator reserves capacity across multiple payers in one operation.
+//!
+//! Implement [`Bucket`] to give each payer a [`Policy`]. Share a [`MemoryClient`]
+//! across requests in one process, or enable the `redis` feature for
+//! `redis::RedisClient`. Both implement [`QuotaClient`].
+//!
+//! 1. Call [`QuotaClient::reserve`] with each payer's debit and the resource limits.
+//! 2. Call [`Reservation::dispatch`] before starting work. Enforce the maximum
+//!    at the provider and report confirmed usage with [`Dispatch::finish`].
+//! 3. Drop the [`Reservation`] to submit usage. An unfinished dispatch counts
+//!    at its maximum. If settlement misses the lease deadline, the store
+//!    charges the full reservation.
+//!
+//! Read a payer's live [`Usage`] with [`MemoryClient::usage`] or `RedisClient::usage`.
+//! Use [`QuotaAdmin`] to publish plans and manage session grants. For direct
+//! control over replay and settlement, see the [`leases`] protocol.
+#![cfg_attr(doctest, doc = include_str!("../README.md"))]
+#![cfg_attr(doctest, doc = include_str!("../docs/how-to/reserve.md"))]
+#![cfg_attr(doctest, doc = include_str!("../docs/reference/quota.md"))]
+
 mod client;
 mod sliding;
 pub use client::{MemoryClient, QuotaClient};
@@ -334,6 +352,45 @@ impl<K: Bucket + Send + Sync> QuotaAdmin<K> for MemoryStore<K> {
     }
 }
 
+/// Current usage for one payer. A snapshot never reserves capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Usage {
+    /// An allowance is closed or a grant is missing. No balance is available.
+    Blocked,
+    /// Debits that still count against the current policy.
+    Balance {
+        /// Current plan limit, which can fall below existing debits.
+        capacity: u64,
+        /// Charges remaining after refill or window rollover.
+        spent: u64,
+        /// Outstanding debits, including expired holds awaiting cleanup.
+        held: u64,
+    },
+    /// Rolling counters combine outstanding and settled debits.
+    Sliding {
+        /// Current rolling limit.
+        capacity: u64,
+        /// Units still counted in the window, including outstanding maxima.
+        used: u64,
+    },
+}
+
+impl Usage {
+    /// Free units at the time of this snapshot. Blocked payers have none.
+    #[must_use]
+    pub const fn available(self) -> u64 {
+        match self {
+            Self::Blocked => 0,
+            Self::Balance {
+                capacity,
+                spent,
+                held,
+            } => capacity.saturating_sub(held).saturating_sub(spent),
+            Self::Sliding { capacity, used } => capacity.saturating_sub(used),
+        }
+    }
+}
+
 struct Buckets<K>(Mutex<Ledger<K>>);
 
 struct Ledger<K> {
@@ -428,11 +485,23 @@ impl<K: Bucket> Ledger<K> {
             .map_or(fallback, |config| config.policy)
     }
 
-    fn free(&mut self, key: &K, policy: Policy) -> u64 {
-        if let Policy::SlidingWindow { capacity, .. } = policy {
-            capacity.saturating_sub(self.windows.used(key, self.now))
+    fn usage(&mut self, key: &K) -> Usage {
+        let default = key.policy();
+        if self.blocked(key, default) {
+            return Usage::Blocked;
+        }
+        let policy = self.policy(key, default);
+        let capacity = policy.capacity();
+        if let Policy::SlidingWindow { .. } = policy {
+            let used = self.windows.used(key, self.now);
+            Usage::Sliding { capacity, used }
         } else {
-            self.balance(key, policy).free(policy)
+            let Balance { spent, held, .. } = self.balance(key, policy);
+            Usage::Balance {
+                capacity,
+                spent,
+                held,
+            }
         }
     }
 
@@ -576,14 +645,11 @@ impl<K: Bucket> Buckets<K> {
     /// Free units at the moment of inspection. A poisoned store reports zero.
     #[must_use]
     pub fn available(&self, scope: &K) -> u64 {
-        self.0.lock().map_or(0, |mut ledger| {
-            let default = scope.policy();
-            if ledger.blocked(scope, default) {
-                return 0;
-            }
-            let policy = ledger.policy(scope, default);
-            ledger.free(scope, policy)
-        })
+        self.usage(scope).map_or(0, Usage::available)
+    }
+
+    fn usage(&self, key: &K) -> Result<Usage, Error> {
+        Ok(self.0.lock().map_err(|_| Error::Unavailable)?.usage(key))
     }
 }
 

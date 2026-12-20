@@ -67,6 +67,16 @@ async fn downgrade_preserves_debt_and_the_original_charge_mapping() {
         ..plan(2, Policy::Allowance { capacity: 1 })
     };
     client.publish(Credits, second).unwrap();
+    let snapshot = client.usage(&Credits).unwrap();
+    assert_eq!(
+        snapshot,
+        calcugator::Usage::Balance {
+            capacity: 1,
+            spent: 3,
+            held: 2,
+        }
+    );
+    assert_eq!(snapshot.available(), 0);
     assert_eq!(client.available(&Credits), 0);
     hold.dispatch([2]).unwrap().finish([1]).unwrap();
     drop(hold);

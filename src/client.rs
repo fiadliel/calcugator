@@ -236,6 +236,17 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         Ok(())
     }
 
+    /// Inspect [usage](crate::Usage) after refreshing the automatic clock.
+    /// Manual clocks move only on [`Self::advance`]. This read doesn't sweep holds.
+    ///
+    /// # Errors
+    /// Returns an error if the clock or store is unavailable.
+    pub fn usage(&self, key: &K) -> Result<crate::Usage, Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh()?;
+        local.buckets.usage(key)
+    }
+
     /// Free units at the last clock update. Returns zero on store failure.
     #[must_use]
     pub fn available(&self, key: &K) -> u64 {

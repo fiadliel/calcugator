@@ -1,4 +1,4 @@
-# Shared quota reference
+# Calcugator quota reference
 
 The experimental `calcugator` crate reserves capacity in one or more
 buckets. A bucket tracks the available units for one payer, such as a
@@ -9,8 +9,9 @@ tenant. A lease holds the reserved units until settlement or expiry.
 Check `Capabilities::MEMORY.validate(policy)` or
 `Capabilities::REDIS.validate(policy)` at startup. Unsupported limits
 return `Error::InvalidBucket`. For generic administration, use
-`QuotaAdmin<K>::CAPABILITIES` and await `publish`. Request handlers only
-need `QuotaStore<K>` for reservation, settlement and cleanup.
+`QuotaAdmin<K>::CAPABILITIES` and await `publish`. Use `QuotaClient<K>` in request
+handlers. The lower-level
+`QuotaStore<K>` protocol exposes reservation, settlement and cleanup.
 
 | Limit | Memory | Redis |
 | --- | --- | --- |
@@ -31,11 +32,11 @@ code. The concrete `MemoryClient` provides synchronous administration
 methods. These bounds restrict generic code. Both concrete clients still
 support administration.
 
-See the [agent session example](../../examples/agent_session.rs)
+See the [agent session example](../how-to/agent-session.md)
 for a shared caller. Keep manual clock advancement, Redis sweeping and
 shutdown in the code that owns the backend.
 
-Use one client per shared quota policy. Both clients accept a function
+Share one client across requests. Both clients accept a function
 that maps payer keys to charges. Each call to `reserve(amounts, limits)`
 creates a separate reservation. The Redis client retries one ambiguous
 reservation with the same ID. If the result remains uncertain, stop
@@ -62,6 +63,30 @@ Pass the request timeout to `RedisClient::new`. By default the client adds
 at expiry. Sweeping returns concurrency slots. Both clients accept whole
 milliseconds up to a total lease lifetime of `u32::MAX` milliseconds
 (about 49 days). A longer lease delays recovery after a worker crash.
+
+## Live quota usage
+
+Call `client.usage(&payer)?` on `MemoryClient` or `client.usage(&payer).await?`
+on `RedisClient`. The corresponding stores offer the same methods.
+Each call reads one payer. Use `snapshot.available()` for free units from
+that same read. A concurrent reservation can change the balance immediately.
+
+| Snapshot | What you can report |
+| --- | --- |
+| `Usage::Balance { capacity, spent, held }` | Current limit, charges still counting against it, and outstanding debits. |
+| `Usage::Sliding { capacity, used }` | Rolling limit and total debits in the window. The counters combine settled usage and outstanding maxima. |
+| `Usage::Blocked` | Closed allowance or missing grant. Free capacity is zero. Read the balance before closing if you need a snapshot. |
+
+For a 10-credit allowance, reserving 5 shows 0 spent, 5 held and 5 free.
+After settlement at 3, the same payer shows 3 spent, 0 held and 7 free.
+A plan downgrade can leave debits above capacity. Only free units clamp
+to zero.
+
+Automatic memory and Redis reads apply elapsed time. Manual memory reads
+use the last clock advance. Reads don't sweep expired holds. Redis may
+still have queued settlements. Concurrent slots count as held until
+release. Token refill, window rollover and retirement discard earlier
+usage, so these snapshots can't reconstruct historical totals.
 
 ## Bucket policies
 
@@ -138,25 +163,29 @@ last active slice.
 
 Keep the same payer key when a tenant changes plans. Publish the new
 `BucketConfig` once per key. Pass the expected configuration from your
-tenant lookup on each reservation. This example uses `MemoryClient`.
+tenant lookup on each reservation. This example uses `MemoryClient` and a tenant whose
+default policy is `Policy::Allowance`.
 For `RedisClient`, await `client.publish(tenant.clone(), plan).await?` and
 use the same `reserve_configured` call.
 
 ```rust
-use calcugator::{BucketConfig, Charge, Policy};
+use calcugator::{Bucket, BucketConfig, Charge, MemoryClient, Policy, Reservation};
 use std::collections::BTreeMap;
 
-let plan = BucketConfig {
-    revision: 42,
-    policy: Policy::Allowance { capacity: 100_000 },
-    charge: Charge::Meter(0),
-};
-client.publish(tenant.clone(), plan)?;
-let reservation = client.reserve_configured(
-    BTreeMap::from([(tenant.clone(), 50)]),
-    [50],
-    BTreeMap::from([(tenant, plan)]),
-).await?;
+async fn reserve_for_tenant<K: Bucket + Send + Sync + 'static>(
+    client: &MemoryClient<K>,
+    tenant: K,
+) -> Result<Reservation<K, 1>, Box<dyn std::error::Error>> {
+    let plan = BucketConfig {
+        revision: 42,
+        policy: Policy::Allowance { capacity: 100_000 },
+        charge: Charge::Meter(0),
+    };
+    client.publish(tenant.clone(), plan)?;
+    let amounts = BTreeMap::from([(tenant.clone(), 50)]);
+    let configs = BTreeMap::from([(tenant, plan)]);
+    Ok(client.reserve_configured(amounts, [50], configs).await?)
+}
 ```
 
 Each publication takes effect independently of admission. An identical
@@ -281,6 +310,9 @@ never panic or block on network I/O.
 
 ## Lease protocol
 
+See the [portable store contract](contract.md) for versioning, result codes
+and rules shared across implementations.
+
 If you use the low-level protocol directly, call `Lease::acquire` only
 once per ID. The store deduplicates debits. Replaying a successful reserve
 can still produce a second local handle to the same debit.
@@ -332,7 +364,10 @@ each admission attempt can remove four more. Sliding counters use a
 separate expiry index with the same cleanup budget. A cleanup backlog cannot
 delay a refill or reset. Partially spent allowances stay in memory until retirement.
 
-The high-level `MemoryClient` keeps only live holds. Each hold has a
+`MemoryClient::available` reads the balance at the last clock update. It
+doesn't advance time or sweep expired holds.
+
+The high-level `MemoryClient` keeps no terminal receipts. Each hold has a
 unique local ticket, even when several share a deadline. The client
 settles each hold once and discards it immediately. If you need replay
 receipts for a transport, use the low-level `MemoryStore`.
@@ -359,7 +394,11 @@ A sweep reclaims expired holds before removing idle receipts.
 
 ## Redis requirements
 
-Enable `calcugator/redis` to use `RedisStore`.
+For clients in other languages, see the [Redis protocol](redis-protocol.md).
+
+Enable the `redis` feature on `calcugator` and use a Tokio runtime with
+I/O and time enabled. Import `RedisClient`, `RedisStore`, `RedisConfig` and
+`RedisKey` from `calcugator::redis`.
 
 Share one `RedisClient` across requests to reuse a timestamp from Redis.
 Each reservation still gets a fresh random nonce. The client never
@@ -369,16 +408,17 @@ If the timestamp falls outside the replay window, the client rejects that
 operation and discards the stale timestamp. Only a new operation can
 request another ID.
 
-Construct the store with `RedisStore::new(RedisConfig { url, namespace })`. Implement
-`RedisKey` with a stable unique string for each payer. All clients must
+Construct the store with `RedisStore::new(RedisConfig { url, namespace })`. Use a
+nonempty namespace containing only ASCII letters, digits, hyphens and
+underscores. Implement `RedisKey` with a stable unique string for each payer. All clients must
 agree on key ordering, encoding and bucket limits. Amounts, capacities
 and refill rates must fit in a `u32`. Redis Lua `cjson` writes 14 significant
 digits, enough for those values and current 13-digit millisecond timestamps.
 
-Transport failures return `Unavailable`. Script and configuration errors
-return `Backend` and should not be retried automatically. A quota denial
-includes `retryAfterSeconds` only when token refill or window resets can
-cover every shortage without waiting for another operation to settle.
+An invalid namespace returns `Error::InvalidBucket`. Redis I/O errors return
+`Error::Unavailable`. An invalid URL or script failure returns `Error::Backend`.
+Avoid automatic retries for backend errors. For a quota denial, check
+[`Recovery::RetryAfter { seconds }`](#recovery-hints) for a delay.
 
 Use `RedisClient::new_with_timing` with `SettlementTiming { attempt, total }`
 to change settlement deadlines. Both durations must be positive whole

@@ -761,3 +761,70 @@ async fn redis_client_keeps_admission_mapping_across_publication() {
     assert_eq!(closed.recovery(), Some(Recovery::Backoff));
     client.shutdown().await;
 }
+
+#[tokio::test]
+#[ignore = "requires CALCUGATOR_TEST_REDIS_URL"]
+async fn protocol_reservation_and_live_usage() {
+    use calcugator::{Usage, redis::RedisConfig};
+
+    let url = std::env::var("CALCUGATOR_TEST_REDIS_URL").unwrap();
+    let ns = namespace();
+    let store = RedisStore::new(RedisConfig {
+        url: &url,
+        namespace: &ns,
+    })
+    .unwrap();
+    let mut conn = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("../spec/redis-reservation.json")).unwrap();
+    let id = store.issue(42).await.unwrap();
+    let command = |settle: bool| {
+        let mut raw = redis::cmd("EVAL");
+        raw.arg(include_str!("../src/leases.lua")).arg(7);
+        for suffix in vector["keys"].as_array().unwrap() {
+            raw.arg(format!(
+                "calcugator:{{{ns}}}:v1:{}",
+                suffix.as_str().unwrap()
+            ));
+        }
+        let mut args = vector["reserve"].clone();
+        if settle {
+            args[0] = "settle".into();
+            args[5] = vector["report"].clone();
+        }
+        for arg in args.as_array().unwrap() {
+            raw.arg(
+                arg.as_str()
+                    .unwrap()
+                    .replace("{issued20}", &format!("{:020}", id.issued_ms))
+                    .replace("{issued}", &id.issued_ms.to_string()),
+            );
+        }
+        raw
+    };
+    let reply: (String, u64, usize) = command(false).query_async(&mut conn).await.unwrap();
+    assert_eq!(serde_json::json!(reply), vector["reply"]);
+
+    let mut req = request(id, 7);
+    req.ttl = Duration::from_secs(30);
+    assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+    let credits = |spent, held| Usage::Balance {
+        capacity: 4,
+        spent,
+        held,
+    };
+    assert_eq!(store.usage(&Key(0)).await.unwrap(), credits(0, 2));
+    assert_eq!(store.usage(&Key(7)).await.unwrap().available(), 0);
+    let used = BTreeMap::from([(Key(0), 1), (Key(7), 1)]);
+    assert_eq!(store.settle(&req, &used).await, Ok(Outcome::Settled));
+    let result: (String, u64, usize) = command(true).query_async(&mut conn).await.unwrap();
+    assert_eq!(result, ("settled".into(), 0, 0));
+    assert_eq!(store.usage(&Key(0)).await.unwrap(), credits(1, 0));
+    assert_eq!(store.usage(&Key(7)).await.unwrap().available(), 1);
+    store.close_allowance(Key(0)).await.unwrap();
+    assert_eq!(store.usage(&Key(0)).await.unwrap(), Usage::Blocked);
+}

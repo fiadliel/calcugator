@@ -140,6 +140,14 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
         Ok(id)
     }
 
+    /// Inspect [usage](crate::Usage) on the primary. Queued settlements may still be pending.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`RedisStore::usage`].
+    pub async fn usage(&self, key: &K) -> Result<crate::Usage, Error> {
+        self.store.usage(key).await
+    }
+
     /// Publish a tenant plan on the shared store.
     ///
     /// # Errors

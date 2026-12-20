@@ -379,6 +379,14 @@ impl<K: Bucket> MemoryStore<K> {
         Ok(())
     }
 
+    /// Inspect [usage](crate::Usage) at the current manual clock without sweeping.
+    ///
+    /// # Errors
+    /// Returns [`Error::Unavailable`] if the store lock is poisoned.
+    pub fn usage(&self, key: &K) -> Result<crate::Usage, Error> {
+        self.lock()?.buckets.usage(key)
+    }
+
     /// Inspect free capacity. A poisoned store reports zero.
     #[must_use]
     pub fn available(&self, key: &K) -> u64 {

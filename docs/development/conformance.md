@@ -1,0 +1,77 @@
+# Run or port the conformance suite
+
+Use the [JSON scenarios](../../spec/conformance.json) to check an
+implementation of the [quota store contract](../reference/contract.md).
+Each scenario has explicit expected results. You can run them without a
+Rust reference process. The suite covers atomic admission, refunds, replay,
+expiry, concurrent requests, plan changes, grant retirement, time-based
+policies and live usage.
+
+## Check the Rust stores
+
+Use Rust 1.100 or later. Run commands from the repository root.
+For the in-memory store, run
+
+```sh
+cargo test --locked --test conformance
+```
+
+Expect `memory_contract` to pass. To include Redis, start a disposable
+Redis instance on port 6379 in another terminal and leave it running.
+
+```sh
+CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
+  cargo test --locked --all-features --test conformance -- --include-ignored
+```
+
+Expect two passing tests. Each runs every scenario. An assertion failure
+identifies the scenario, step number and operation. The Redis adapter
+creates a fresh namespace per scenario and leaves test data behind. It
+advances only the test namespace's monotonic clock to a future epoch.
+Never use a production namespace for these tests.
+
+## Implement a runner
+
+1. Check the top-level `contract` version. Reject unsupported versions and
+   unknown operations. For each scenario start with an empty store and a
+   controlled clock at `epoch_ms`. Time stays fixed between advances.
+2. Build keys from `payers` using the exact names in ascending UTF-8 byte
+   order. Each policy object has one entry. `allowance` and `concurrent`
+   take a capacity. Other policies name their parameters. `grant` uses an
+   absolute creation deadline. `sliding` uses rotating slices.
+3. Resolve named `plans` to policy and revision with charge meter 0.
+   Resolve `requests` by name. Add `issued_ms` (default 0) to the epoch,
+   then combine it with `nonce` to form the ID. Use `ttl_ms` unchanged.
+   `amounts` maps payer names to maxima. The optional `plans` map selects
+   a plan by name for each published payer. A missing map means no plans.
+4. Execute each pair in `steps` in order. The first element is a single
+   operation and the second is its expected result. Compare JSON values
+   exactly, ignoring object field order. Fail on missing results, unknown
+   codes or transport errors. Never advance time to make a test pass.
+
+| Operation | Input | Result to compare |
+| --- | --- | --- |
+| `advance` | Elapsed milliseconds | `advanced` after moving the clock without sweeping |
+| `reserve` | Request name | `{"open_ms":5000}` for 5 seconds remaining, a terminal outcome, a denial object or an error code |
+| `race` | Two request names | Start both together, wait for both, then place the open result first. Either worker can win. |
+| `settle` | Request name and final payer amounts | Outcome or error code |
+| `sweep` | Positive batch limit | Check that the processed count is between zero and the limit. Return `swept`. Internal cleanup counts can differ. |
+| `usage` | Payer name | Snapshot with `free` or `blocked` |
+| `publish` | Payer name and plan name | `published` or error code |
+| `create`, `close`, `retire` | Payer name | `active`, `closed`, `pending`, `retired` or error code |
+
+Use [semantic result codes](../reference/contract.md#result-codes).
+A denial object contains `denied` and `payer`, plus `seconds` only for
+`retry_after`. The [Rust runner source](../../tests/conformance.rs)
+shows the mapping. A Redis client should also run the
+[wire compatibility check](../reference/redis-protocol.md#check-interoperability).
+
+## Add a scenario
+
+Give the scenario a descriptive name. Keep names and numeric values
+portable across languages. Use a new nonce for independent operations.
+Repeat a nonce and issue time only to test replay. Include usage checks
+after denials, refunds and cleanup so incorrect state changes fail the test.
+Derive expectations from the contract and run both stores before committing.
+Keep backend-specific limits, performance tests and transport fault injection
+in the [store checks](quota.md).

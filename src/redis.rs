@@ -68,6 +68,10 @@ impl RedisStore {
     }
 
     async fn call(&self, args: [&str; 6]) -> Result<(String, u64, usize), Error> {
+        self.invoke(args).await
+    }
+
+    async fn invoke<T: redis::FromRedisValue>(&self, args: [&str; 6]) -> Result<T, Error> {
         let mut connection = {
             let mut slot = self.connection.lock().await;
             if let Some(conn) = slot.as_ref() {
@@ -98,10 +102,7 @@ impl RedisStore {
             call.arg(arg);
         }
         call.arg(REPLAY_WINDOW.as_millis().to_string());
-        match call
-            .invoke_async::<(String, u64, usize)>(&mut connection)
-            .await
-        {
+        match call.invoke_async::<T>(&mut connection).await {
             Ok(reply) => Ok(reply),
             Err(error) => {
                 let failure = Self::classify(&error);
@@ -203,6 +204,30 @@ impl RedisStore {
             "retired" => Ok(true),
             "pending" => Ok(false),
             "incompatible" => Err(Error::InvalidBucket),
+            _ => Err(Error::Backend),
+        }
+    }
+
+    /// Inspect [usage](crate::Usage) in one script call without sweeping expired holds.
+    ///
+    /// # Errors
+    /// Returns an error on invalid limits or a failed Redis call.
+    pub async fn usage<K: RedisKey + Sync>(&self, key: &K) -> Result<crate::Usage, Error> {
+        use crate::Usage;
+        let payload = encode(&BTreeMap::from([(key.clone(), 0)]), &BTreeMap::new())?;
+        let (code, capacity, spent, held): (String, u64, u64, u64) =
+            self.invoke(["usage", "", "", "", &payload, ""]).await?;
+        match code.as_str() {
+            "blocked" => Ok(Usage::Blocked),
+            "balance" => Ok(Usage::Balance {
+                capacity,
+                spent,
+                held,
+            }),
+            "sliding" => Ok(Usage::Sliding {
+                capacity,
+                used: spent,
+            }),
             _ => Err(Error::Backend),
         }
     }
