@@ -1,0 +1,58 @@
+# Test Redis failure recovery
+
+Run the [failure tests](../../tests/failures.rs) on Linux or macOS with
+Rust 1.100 or later and `redis-server` on your path. The tests start their
+own Redis processes. You don't need a running Redis service or a configured
+`CALCUGATOR_TEST_REDIS_URL`.
+
+## Run the suite
+
+From the repository root, run
+
+```sh
+cargo test -p calcugator --locked --all-features --test failures -- --ignored
+```
+
+Expect six passing tests. The worker test starts another copy of the test
+binary, so you may see an extra `running 1 test` line. The parent checks
+the child's exit status.
+
+If Redis is installed outside your path, set `REDIS_SERVER` to the absolute
+path of the executable. To repeat a single test, add its name as a filter.
+
+```sh
+cargo test -p calcugator --locked --all-features --test failures -- \
+  --ignored --exact outage_exhausts_retries_then_expiry_recovers_slots
+```
+
+## What the tests check
+
+| Failure | Expected evidence |
+| --- | --- |
+| Disconnect during reserve | Before commit, no debit exists. After commit, retrying the same ID returns the remaining time on the original lease. |
+| Disconnect during automatic admission or settlement | The client retries once. The operation spends two credits and releases its slot exactly once. Replaying a lost success doesn't fabricate a second event. |
+| Redis down during settlement | Both attempts fail. After restart the hold survives. Sweeping at the deadline charges all five credits and releases the slot, even with a full telemetry buffer. |
+| Worker exits during dispatch | Neither destructor runs. A sweep one millisecond before expiry leaves the hold intact. A sweep at expiry releases the slot. |
+| Redis crashes and its clock falls behind | Acknowledged receipts, held units and the clock floor survive restart. A forward jump past cutoff prevents replay. A second restart after cleanup cannot reopen an old ID. |
+| Cleanup backlog during admission | Each four-record sweep releases four expired slots ahead of older receipts while another worker remains live. After admissions stop, 144 receipts drain in bounded batches. |
+
+## Isolation and limits
+
+The [server fixture](../../tests/failures/server.rs) creates a private
+directory under `/tmp` per server and disables TCP. It stops its own child
+processes and removes their directories on normal test exit or panic.
+For a disconnect it intercepts one Unix socket connection. It either
+closes the connection before forwarding the selected script invocation
+or waits for Redis to confirm the commit and discards the reply.
+Retries connect directly to Redis.
+
+The fixture advances the namespace clock floor ahead of wall time.
+After a restart, the server's wall clock is behind the retained floor.
+The tests never change the host clock.
+
+Redis uses an append-only file with `appendfsync always`. These tests
+cover process crashes with retained writes. They don't simulate disk
+loss, replication lag, failover to a stale primary or a duplicate call
+to an external provider. If recovery can lose acknowledged state, follow
+the [recovery requirements](../reference/quota.md#recovery-requirements)
+before admitting work.

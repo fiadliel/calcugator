@@ -1,0 +1,376 @@
+//! Real process and transport failures. See docs/development/failures.md.
+#![cfg(all(unix, feature = "redis"))]
+
+#[path = "failures/server.rs"]
+mod server;
+
+use calcugator::{
+    Bucket, Charge, Error, Policy, QuotaReporter, QuotaStore, ReserveError, Telemetry, Usage,
+    leases::{Outcome, Request, Status},
+    redis::{RedisClient, RedisKey, RedisStore, SettlementTiming},
+};
+use server::{Cut, Server};
+use std::{collections::BTreeMap, num::NonZeroUsize, process::Command, sync::Arc, time::Duration};
+
+// Keep the namespace clock ahead of wall time, including across Redis restarts.
+const START: u64 = 4_102_444_800_000;
+const LIMIT: u64 = 10_000;
+const SLOTS: u64 = 16;
+const ONE: NonZeroUsize = NonZeroUsize::MIN;
+const REQUEST_MS: u64 = 8_000;
+const DELIVERY_MS: u64 = 5_000;
+// RedisClient adds the dispatch margin and settlement budget to the request.
+const LEASE_MS: u64 = REQUEST_MS + DELIVERY_MS + 100;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Key {
+    Credits,
+    Slots,
+}
+use Key::{Credits, Slots};
+
+impl Bucket for Key {
+    fn policy(&self) -> Policy {
+        match self {
+            Credits => Policy::Allowance { capacity: LIMIT },
+            Slots => Policy::Concurrent { capacity: SLOTS },
+        }
+    }
+}
+
+impl RedisKey for Key {
+    fn redis_key(&self) -> String {
+        match self {
+            Credits => "credits".into(),
+            Slots => "slots".into(),
+        }
+    }
+}
+
+fn amounts(credits: u64) -> BTreeMap<Key, u64> {
+    BTreeMap::from([(Credits, credits), (Slots, 1)])
+}
+
+fn client(store: Arc<RedisStore>) -> RedisClient<Key> {
+    RedisClient::new_with_timing(
+        store,
+        Duration::from_millis(REQUEST_MS),
+        |key| {
+            if *key == Credits {
+                Charge::Meter(0)
+            } else {
+                Charge::Fixed
+            }
+        },
+        SettlementTiming {
+            attempt: Duration::from_secs(2),
+            total: Duration::from_millis(DELIVERY_MS),
+        },
+    )
+    .unwrap()
+}
+
+async fn request(store: &RedisStore, nonce: u128) -> Request<Key> {
+    Request {
+        id: store.issue(nonce).await.unwrap(),
+        ttl: Duration::from_secs(1),
+        amounts: amounts(5),
+        configs: BTreeMap::new(),
+    }
+}
+
+async fn balances(store: &RedisStore, spent: u64, held: u64) {
+    let report = store.report(&[Credits, Slots]).await.unwrap();
+    assert_eq!(
+        report.payers[&Credits].usage,
+        Usage::Balance {
+            capacity: LIMIT,
+            spent,
+            held: 5 * held
+        }
+    );
+    assert_eq!(
+        report.payers[&Slots].usage,
+        Usage::Balance {
+            capacity: SLOTS,
+            spent: 0,
+            held
+        }
+    );
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn reserve_disconnects_on_both_sides_of_commit() {
+    for point in [Cut::Before, Cut::After] {
+        let server = Server::new();
+        server.advance_to(START);
+        let direct = server.store();
+        // Preload the Lua script independently of the connection being interrupted.
+        let req = request(&direct, 1).await;
+        let (store, cut) = server.cut("reserve", point);
+        let (telemetry, events) = Telemetry::channel(16.try_into().unwrap());
+        let store = store.with_telemetry(telemetry);
+        let first = store.reserve(&req).await;
+        cut.join().unwrap();
+        assert_eq!(
+            first,
+            Err(ReserveError::Failed(Error::Unavailable)),
+            "{point:?}"
+        );
+        balances(&direct, 0, u64::from(point == Cut::After)).await;
+        server.advance_to(START + 100);
+        let remaining = if point == Cut::After { 900 } else { 1000 };
+        assert_eq!(
+            store.reserve(&req).await,
+            Ok(Status::Open {
+                remaining: Duration::from_millis(remaining)
+            })
+        );
+        balances(&direct, 0, 1).await;
+        assert_eq!(store.settle(&req, &amounts(2)).await, Ok(Outcome::Settled));
+        balances(&direct, 2, 0).await;
+        assert_eq!(
+            events.try_iter().filter(|e| e.name == "reserved").count(),
+            usize::from(point == Cut::Before)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn client_retries_ambiguous_reservations_and_settlements() {
+    for (op, point) in [
+        ("reserve", Cut::Before),
+        ("reserve", Cut::After),
+        ("settle", Cut::Before),
+        ("settle", Cut::After),
+    ] {
+        let server = Server::new();
+        server.advance_to(START);
+        let direct = server.store();
+        direct.issue(0).await.unwrap();
+        let (store, cut) = server.cut(op, point);
+        let (telemetry, events) = Telemetry::channel(32.try_into().unwrap());
+        let client = client(Arc::new(store.with_telemetry(telemetry)));
+        let hold = client.reserve(amounts(5), [5]).await.unwrap();
+        balances(&direct, 0, 1).await;
+        hold.dispatch([5]).unwrap().finish([2]).unwrap();
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(8), client.shutdown())
+            .await
+            .unwrap();
+        cut.join().unwrap();
+        balances(&direct, 2, 0).await;
+        let events: Vec<_> = events.try_iter().collect();
+        let count = |name| events.iter().filter(|e| e.name == name).count();
+        let attempts = |operation| {
+            events
+                .iter()
+                .filter(|e| e.operation == operation && e.name == "attempt")
+                .count()
+        };
+        assert_eq!(
+            attempts("reserve"),
+            1 + usize::from(op == "reserve"),
+            "{events:?}"
+        );
+        assert_eq!(
+            attempts("settle"),
+            1 + usize::from(op == "settle"),
+            "{events:?}"
+        );
+        assert_eq!(count("backend_failure"), 1, "{events:?}");
+        assert_eq!(count("settlement_unconfirmed"), 0);
+        // The lost success reply also loses its telemetry, even after replay.
+        assert_eq!(
+            count("reserved"),
+            usize::from(op != "reserve" || point == Cut::Before)
+        );
+        let observed = usize::from(op != "settle" || point == Cut::Before);
+        assert_eq!(count("settled"), observed);
+        assert_eq!(count("refunded"), observed);
+    }
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn outage_exhausts_retries_then_expiry_recovers_slots() {
+    for capacity in [32, 1] {
+        let mut server = Server::new();
+        server.advance_to(START);
+        let (telemetry, events) = Telemetry::channel(capacity.try_into().unwrap());
+        let store = Arc::new(server.store().with_telemetry(telemetry.clone()));
+        let client = client(store.clone());
+        let hold = client.reserve(amounts(5), [5]).await.unwrap();
+        hold.dispatch([5]).unwrap().finish([1]).unwrap();
+        let before_outage = telemetry.dropped();
+        server.crash();
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(8), client.shutdown())
+            .await
+            .unwrap();
+        if capacity == 1 {
+            assert!(telemetry.dropped() > before_outage);
+        } else {
+            let events: Vec<_> = events
+                .try_iter()
+                .filter(|e| e.operation == "settle")
+                .collect();
+            assert_eq!(
+                events.iter().filter(|e| e.name == "attempt").count(),
+                2,
+                "{events:?}"
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.name == "backend_failure")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.name == "settlement_unconfirmed")
+                    .count(),
+                1
+            );
+        }
+        server.start();
+        balances(&store, 0, 1).await;
+        server.advance_to(START + LEASE_MS);
+        assert_eq!(store.sweep(ONE).await.unwrap(), 1);
+        balances(&store, 5, 0).await;
+        assert_eq!(store.sweep(ONE).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn worker_disappears_during_dispatch() {
+    const WORKER: &str = "CALCUGATOR_TEST_WORKER_SOCKET";
+    if let Ok(url) = std::env::var(WORKER) {
+        assert!(url.starts_with("redis+unix:///tmp/calcugator-"));
+        let client = client(Arc::new(server::store(&url)));
+        let hold = client.reserve(amounts(5), [5]).await.unwrap();
+        let _in_flight = hold.dispatch([5]).unwrap();
+        // Exit without running either destructor or draining the Tokio runtime.
+        std::process::exit(42);
+    }
+    let server = Server::new();
+    server.advance_to(START);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "worker_disappears_during_dispatch"])
+        .env(WORKER, server.url())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(42));
+    let store = server.store();
+    balances(&store, 0, 1).await;
+    server.advance_to(START + LEASE_MS - 1);
+    assert_eq!(store.sweep(ONE).await.unwrap(), 0);
+    server.advance_to(START + LEASE_MS);
+    assert_eq!(store.sweep(ONE).await.unwrap(), 1);
+    balances(&store, 5, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn restart_preserves_receipts_and_clock_across_time_jumps() {
+    let mut server = Server::new();
+    server.advance_to(START);
+    let store = server.store();
+    let settled = request(&store, 1).await;
+    let live = request(&store, 2).await;
+    for req in [&settled, &live] {
+        assert!(matches!(store.reserve(req).await, Ok(Status::Open { .. })));
+    }
+    assert_eq!(
+        store.settle(&settled, &amounts(2)).await,
+        Ok(Outcome::Settled)
+    );
+    server.advance_to(START + 400);
+    server.crash();
+    server.start();
+    // Redis TIME is behind the retained high-water mark on the replacement process.
+    let store = server.store();
+    assert_eq!(store.issue(3).await.unwrap().issued_ms, START + 400);
+    assert_eq!(
+        store.reserve(&live).await,
+        Ok(Status::Open {
+            remaining: Duration::from_millis(600)
+        })
+    );
+    assert_eq!(
+        store.reserve(&settled).await,
+        Ok(Status::Closed(Outcome::Settled))
+    );
+    assert_eq!(
+        store.settle(&settled, &amounts(1)).await,
+        Err(Error::Conflict)
+    );
+    balances(&store, 2, 1).await;
+    server.advance_to(START + 120_000);
+    assert_eq!(
+        store.settle(&live, &amounts(0)).await,
+        Err(Error::OutsideWindow)
+    );
+    assert_eq!(store.sweep(ONE).await.unwrap(), 1);
+    balances(&store, 7, 0).await;
+    assert_eq!(store.sweep(ONE).await.unwrap(), 1);
+    server.crash();
+    server.start();
+    let store = server.store();
+    for req in [&settled, &live] {
+        assert_eq!(
+            store.reserve(req).await,
+            Err(ReserveError::Failed(Error::OutsideWindow))
+        );
+    }
+    balances(&store, 7, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn bounded_sweeps_release_slots_while_admission_continues() {
+    let server = Server::new();
+    server.advance_to(START);
+    let store = server.store();
+    let batch = NonZeroUsize::new(4).unwrap();
+    for nonce in 0..64 {
+        let req = request(&store, nonce).await;
+        assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+        assert_eq!(store.settle(&req, &amounts(0)).await, Ok(Outcome::Settled));
+    }
+    // Older terminal receipts remain due while each batch of workers disappears.
+    for turn in 0..16 {
+        let now = START + 60_000 + turn * 1000;
+        server.advance_to(now);
+        for offset in 0..4 {
+            let req = request(&store, u128::from(100 + turn * 4 + offset)).await;
+            assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+        }
+        balances(&store, turn * 20, 4).await;
+        server.advance_to(now + 1000);
+        let active = request(&store, u128::from(500 + turn)).await;
+        assert!(matches!(
+            store.reserve(&active).await,
+            Ok(Status::Open { .. })
+        ));
+        assert_eq!(store.sweep(batch).await.unwrap(), 4);
+        balances(&store, (turn + 1) * 20, 1).await;
+        assert_eq!(
+            store.settle(&active, &amounts(0)).await,
+            Ok(Outcome::Settled)
+        );
+    }
+    server.advance_to(START + 200_000);
+    // Every successful admission still has a receipt, including the expired workers.
+    let receipts: usize = 64 + 16 * (4 + 1);
+    for _ in 0..receipts / batch {
+        assert_eq!(store.sweep(batch).await.unwrap(), batch.get());
+    }
+    assert_eq!(store.sweep(batch).await.unwrap(), 0);
+    balances(&store, 320, 0).await;
+}

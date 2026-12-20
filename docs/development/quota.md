@@ -7,7 +7,8 @@ it specifies another directory.
 
 Start with the [portable conformance suite](conformance.md) to check
 observable results on both stores. Use the traces and models below for
-implementation details and longer sequences.
+implementation details and longer sequences. For actual disconnects and
+process crashes, [test Redis failure recovery](failures.md).
 
 ## Compare the memory and Redis stores
 

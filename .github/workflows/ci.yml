@@ -39,3 +39,15 @@ jobs:
         env:
           CALCUGATOR_PYTHON: examples/python/.venv/bin/python
         run: cargo +1.100.0 test --locked --all-features --test python -- --ignored
+  failure-injection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Install local Redis binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes redis-server
+      - name: Exercise process crashes and socket disconnects
+        run: cargo +1.100.0 test --locked --all-features --test failures -- --ignored

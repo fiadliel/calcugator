@@ -31,6 +31,7 @@ cargo doc --locked --all-features --no-deps
 ## Development
 
 - [Run or port the conformance suite](development/conformance.md)
+- [Test Redis failure recovery](development/failures.md)
 - [Compare the stores and check the TLA+ models](development/quota.md)
 - [Measure accounting costs](../bench/quota.md)
 - [Write documentation](development/documentation.md)
