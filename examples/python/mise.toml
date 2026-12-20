@@ -1,0 +1,15 @@
+[tools]
+python = "3.15"
+uv = "0.13.6"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
+
+[tasks.install]
+run = "uv sync --locked"
+
+[tasks.demo]
+run = "python demo.py"
+
+[tasks.check]
+run = ["ruff format --check .", "ruff check .", "ty check", "python -m pytest -q"]

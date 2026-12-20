@@ -5,6 +5,9 @@ Use the [conformance suite](../development/conformance.md) to check
 accounting behavior and the [wire example](#check-interoperability) to
 check Redis encoding.
 
+See the [Python example](../../examples/python/README.md) for a runnable
+implementation and a cross-language replay test.
+
 A trusted worker in any language can share a Calcugator namespace by
 running the [Lua script](../../src/leases.lua) on the same Redis primary.
 Use the same script revision across clients. This experimental protocol

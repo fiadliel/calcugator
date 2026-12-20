@@ -62,6 +62,7 @@ call draws from the same balance.
 - [Report live quota usage](docs/reference/quota.md#live-quota-usage).
 - [Read the portable store contract](docs/reference/contract.md) or
   [run the conformance suite](docs/development/conformance.md).
+- [Run the Python example](examples/python/README.md) against Redis.
 - [Use the Redis protocol from another language](docs/reference/redis-protocol.md).
 - [Choose a policy](docs/reference/quota.md#bucket-policies) or
   [handle a denial](docs/reference/quota.md#recovery-hints).

@@ -1,0 +1,17 @@
+[project]
+name = "calcugator-redis-example"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = ["redis>=7"]
+
+[dependency-groups]
+dev = ["pytest>=9", "ruff", "ty"]
+
+[tool.uv]
+package = false
+
+[tool.ruff.lint]
+extend-select = ["B", "I", "UP", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+addopts = "--strict-markers"

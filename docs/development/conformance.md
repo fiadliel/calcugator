@@ -30,6 +30,11 @@ creates a fresh namespace per scenario and leaves test data behind. It
 advances only the test namespace's monotonic clock to a future epoch.
 Never use a production namespace for these tests.
 
+## Check the Python binding
+
+Follow the [Python example](../../examples/python/README.md) to run the
+same scenarios through redis-py and replay reservations between languages.
+
 ## Implement a runner
 
 1. Check the top-level `contract` version. Reject unsupported versions and
