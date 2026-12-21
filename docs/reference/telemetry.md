@@ -93,7 +93,7 @@ reservation IDs, namespaces, URLs, payloads and exception text.
 | `backend_failure` | One failed backend call with reason `unavailable` or `backend`. A transport failure can leave the outcome unknown. |
 | `settlement_unconfirmed` | The Rust Redis client finished background delivery without confirmation. Earlier attempts can also have failure events. |
 
-The portable attempt operations are `reserve`, `settle` and explicit
+The portable attempt operations are `reserve`, `renew`, `settle` and explicit
 `sweep`. Redis also measures `time`, `read` and `admin` script calls.
 The local memory client emits cleanup counts when it reclaims expired
 holds during other calls. Argument validation before a store call and

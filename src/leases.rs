@@ -23,7 +23,7 @@ pub struct ReservationId {
 /// Maximum age for first admission. Longer leases extend receipt retention.
 pub const REPLAY_WINDOW: Duration = Duration::from_secs(60);
 
-/// Maximum lease duration in both stores, in whole milliseconds.
+/// Maximum total lifetime from admission, including renewals, in whole milliseconds.
 pub const MAX_LEASE_TTL: Duration = Duration::from_millis(u32::MAX as u64);
 
 pub(crate) fn validate_ttl(ttl: Duration) -> Result<(), Error> {
@@ -122,6 +122,16 @@ pub trait QuotaStore<K>: Send + Sync {
         &self,
         request: &Request<K>,
     ) -> impl Future<Output = Result<Status, ReserveError<K>>> + Send;
+
+    /// Extend an open lease to at least `lifetime` from original admission.
+    /// Keep the request unchanged. Retry the same target after a lost reply.
+    /// Targets must be positive whole milliseconds up to [`MAX_LEASE_TTL`].
+    /// Only an open response permits continued work by the original owner.
+    fn renew(
+        &self,
+        request: &Request<K>,
+        lifetime: Duration,
+    ) -> impl Future<Output = Result<Status, Error>> + Send;
 
     /// Close once with a complete usage report. An identical retry returns
     /// the same outcome. At the deadline expiry wins, even before a sweep.
@@ -301,6 +311,7 @@ enum Phase<K: Bucket> {
 
 struct Record<K: Bucket> {
     request: Request<K>,
+    admitted: Duration,
     deadline: Duration,
     phase: Phase<K>,
 }
@@ -435,6 +446,19 @@ impl<K: Bucket> MemoryStore<K> {
     }
 }
 
+impl<K: Bucket> State<K> {
+    fn existing(&mut self, request: &Request<K>) -> Result<&mut Record<K>, Error> {
+        request
+            .validate()
+            .map_err(ReserveError::into_receipt_error)?;
+        let Some(record) = self.records.get_mut(&request.id) else {
+            request.id.validate(self.now)?;
+            return Err(Error::Unknown);
+        };
+        Ok(record)
+    }
+}
+
 impl<K: Bucket> Record<K> {
     // A replay cannot extend retention by supplying a different TTL.
     fn cutoff(&self) -> Duration {
@@ -486,6 +510,16 @@ impl<K: Bucket + Send + Sync> QuotaStore<K> for MemoryStore<K> {
         result
     }
 
+    async fn renew(&self, request: &Request<K>, lifetime: Duration) -> Result<Status, Error> {
+        let start = self.telemetry.start();
+        let result = self.renew_now(request, lifetime);
+        self.telemetry.attempt("renew", start);
+        if let Err(error) = result {
+            self.telemetry.memory_failure("renew", error);
+        }
+        result
+    }
+
     async fn settle(
         &self,
         request: &Request<K>,
@@ -506,8 +540,8 @@ impl<K: Bucket> MemoryStore<K> {
             return record.status(request, state.now).map_err(Into::into);
         }
         request.id.validate(state.now)?;
-        let deadline = state
-            .now
+        let admitted = state.now;
+        let deadline = admitted
             .checked_add(request.ttl)
             .ok_or(Error::InvalidDuration)?;
         let hold = state
@@ -526,6 +560,7 @@ impl<K: Bucket> MemoryStore<K> {
             request.id,
             Record {
                 request: request.clone(),
+                admitted,
                 deadline,
                 phase: Phase::Open(hold),
             },
@@ -555,20 +590,34 @@ impl<K: Bucket> MemoryStore<K> {
         result
     }
 
+    fn renew_now(&self, request: &Request<K>, lifetime: Duration) -> Result<Status, Error> {
+        validate_ttl(lifetime)?;
+        let mut state = self.lock()?;
+        let now = state.now;
+        let record = state.existing(request)?;
+        let status = record.status(request, now)?;
+        if let Status::Closed(_) = status {
+            return Ok(status);
+        }
+        let target = record
+            .admitted
+            .checked_add(lifetime)
+            .ok_or(Error::InvalidDuration)?;
+        if target <= record.deadline {
+            return Ok(status);
+        }
+        let old = std::mem::replace(&mut record.deadline, target);
+        state.deadlines.remove(&(old, request.id));
+        state.deadlines.insert((target, request.id));
+        Ok(Status::Open {
+            remaining: target.saturating_sub(now),
+        })
+    }
+
     fn commit(&self, request: &Request<K>, usage: &BTreeMap<K, u64>) -> Result<Outcome, Error> {
         let mut state = self.lock()?;
         let now = state.now;
-        validate_ttl(request.ttl)?;
-        if request.amounts.is_empty() {
-            return Err(Error::InvalidBucket);
-        }
-        if extra_config(&request.amounts, &request.configs).is_some() {
-            return Err(Error::RevisionConflict);
-        }
-        let Some(record) = state.records.get_mut(&request.id) else {
-            request.id.validate(now)?;
-            return Err(Error::Unknown);
-        };
+        let record = state.existing(request)?;
         if let Status::Closed(outcome) = record.status(request, now)? {
             if let Phase::Settled(original) = &record.phase
                 && original != usage

@@ -7,7 +7,7 @@ mod server;
 use calcugator::{
     Bucket, Charge, Error, Policy, QuotaReporter, QuotaStore, ReserveError, Telemetry, Usage,
     leases::{Outcome, Request, Status},
-    redis::{RedisClient, RedisKey, RedisStore, SettlementTiming},
+    redis::{RedisClient, RedisKey, RedisStore, SettlementTiming, SweeperConfig},
 };
 use server::{Cut, Server};
 use std::{collections::BTreeMap, num::NonZeroUsize, process::Command, sync::Arc, time::Duration};
@@ -410,4 +410,112 @@ async fn concurrent_reconnect_recovers_one_shared_store() {
     let mut admin = server.client().get_connection().unwrap();
     let clients: String = redis::cmd("CLIENT").arg("LIST").query(&mut admin).unwrap();
     assert_eq!(clients.lines().count(), 2, "one store and one inspector");
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn sweeper_recovers_lost_reply_drains_backlog_and_stops_while_idle() {
+    let server = Server::new();
+    server.advance_to(START);
+    let direct = server.store();
+    for nonce in 0..6 {
+        let req = request(&direct, nonce).await;
+        assert!(matches!(
+            direct.reserve(&req).await,
+            Ok(Status::Open { .. })
+        ));
+    }
+    server.advance_to(START + 1000);
+    let (store, cut) = server.cut("sweep", Cut::After);
+    let (telemetry, events) = Telemetry::channel(32.try_into().unwrap());
+    let store = store.with_telemetry(telemetry);
+    let config = SweeperConfig {
+        batch_size: 2.try_into().unwrap(),
+        interval: Duration::from_secs(60),
+        ..SweeperConfig::default()
+    };
+    let stop = async {
+        let mut batches = Vec::new();
+        let mut failures = 0;
+        loop {
+            for event in events.try_iter() {
+                match event.name {
+                    "backend_failure" => failures += 1,
+                    "cleanup" => {
+                        batches.push(event.count);
+                        if event.count == 0 {
+                            // The first two expirations committed without a reply.
+                            assert_eq!(batches, [2, 2, 0]);
+                            assert_eq!(failures, 1);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), store.run_sweeper(config, stop))
+        .await
+        .unwrap()
+        .unwrap();
+    cut.join().unwrap();
+    balances(&direct, 30, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn sweeper_bounds_inflight_shutdown_and_reports_timeout() {
+    let server = Server::new();
+    let (telemetry, events) = Telemetry::channel(16.try_into().unwrap());
+    let store = server.store().with_telemetry(telemetry);
+    store.issue(0).await.unwrap();
+    redis::cmd("CLIENT")
+        .arg("PAUSE")
+        .arg(10000)
+        .query::<()>(&mut server.client().get_connection().unwrap())
+        .unwrap();
+    let config = SweeperConfig {
+        timeout: Duration::from_millis(100),
+        ..SweeperConfig::default()
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut driver = std::pin::pin!(store.run_sweeper(config, async { stopped.await.unwrap() }));
+    // Poll through the cooperative yield and into the paused Redis call.
+    assert!(futures::poll!(&mut driver).is_pending());
+    assert!(futures::poll!(&mut driver).is_pending());
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), driver)
+        .await
+        .unwrap()
+        .unwrap();
+    let observed: Vec<_> = events
+        .try_iter()
+        .filter(|event| event.operation == "sweep")
+        .map(|event| (event.name, event.reason))
+        .collect();
+    assert_eq!(
+        observed,
+        [("attempt", None), ("backend_failure", Some("unavailable"))]
+    );
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn sweeper_propagates_script_errors() {
+    let server = Server::new();
+    redis::cmd("SET")
+        .arg("calcugator:{test}:v1:deadlines")
+        .arg("wrong type")
+        .query::<()>(&mut server.client().get_connection().unwrap())
+        .unwrap();
+    let store = server.store();
+    let driver = store.run_sweeper(SweeperConfig::default(), std::future::pending());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .unwrap(),
+        Err(Error::Backend)
+    );
 }

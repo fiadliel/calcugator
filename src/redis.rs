@@ -1,7 +1,9 @@
 //! Optional Redis backend. Use a dedicated namespace on one writable primary.
 mod client;
 mod connection;
+mod sweeper;
 pub use client::{RedisClient, SettlementTiming};
+pub use sweeper::SweeperConfig;
 
 use crate::{
     Bucket, BucketConfig, Capabilities, Charge, Error, GrantSettlement, Recovery, ReserveError,
@@ -88,6 +90,7 @@ impl RedisStore {
             let op = match args[0] {
                 "reserve" => "reserve",
                 "settle" => "settle",
+                "renew" => "renew",
                 "sweep" => "sweep",
                 "time" => "time",
                 "report" | "usage" | "available" => "read",
@@ -287,29 +290,19 @@ impl RedisStore {
     async fn apply<K: RedisKey + Sync>(
         &self,
         req: &Request<K>,
-        usage: Option<&BTreeMap<K, u64>>,
+        operation: &str,
+        report: &str,
     ) -> Result<Status, ReserveError<K>> {
         req.validate()?;
         let payload = encode(&req.amounts, &req.configs)?;
-        let mut report = String::new();
-        if let Some(used) = usage
-            && used.len() == req.amounts.len()
-            && req
-                .amounts
-                .iter()
-                .all(|(k, max)| used.get(k).is_some_and(|n| n <= max))
-        {
-            report = serde_json::to_string(&used.values().collect::<Vec<_>>())
-                .map_err(|_| Error::InvalidUsage)?;
-        }
         let (code, value, index) = self
             .call([
-                if usage.is_some() { "settle" } else { "reserve" },
+                operation,
                 &format!("{:020}:{:039}", req.id.issued_ms, req.id.nonce),
                 &req.id.issued_ms.to_string(),
                 &req.ttl.as_millis().to_string(),
                 &payload,
-                &report,
+                report,
             ])
             .await?;
         // Lua indexes the encoded payers in the same order as the request.
@@ -343,6 +336,7 @@ impl RedisStore {
             "capacity" => denied(Recovery::ReduceRequest),
             "closed" => denied(Recovery::AllowanceClosed),
             "revision" => denied(Recovery::RefreshPlan),
+            "invalid_duration" => Err(Error::InvalidDuration.into()),
             "invalid" => Err(Error::InvalidUsage.into()),
             "conflict" => Err(Error::Conflict.into()),
             "unknown" => Err(Error::Unknown.into()),
@@ -496,26 +490,36 @@ impl<K: RedisKey + Send + Sync> crate::QuotaAdmin<K> for RedisStore {
 
 impl<K: RedisKey + Send + Sync> QuotaStore<K> for RedisStore {
     async fn reserve(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
-        let result = self.apply(request, None).await;
+        let result = self.apply(request, "reserve", "").await;
         self.telemetry.admission(&result);
         result
     }
+    async fn renew(&self, request: &Request<K>, lifetime: Duration) -> Result<Status, Error> {
+        crate::leases::validate_ttl(lifetime)?;
+        self.apply(request, "renew", &lifetime.as_millis().to_string())
+            .await
+            .map_err(ReserveError::into_receipt_error)
+    }
+
     async fn settle(
         &self,
         request: &Request<K>,
         usage: &BTreeMap<K, u64>,
     ) -> Result<Outcome, Error> {
+        let mut report = String::new();
+        if usage.len() == request.amounts.len()
+            && request
+                .amounts
+                .iter()
+                .all(|(k, max)| usage.get(k).is_some_and(|n| n <= max))
+        {
+            report = serde_json::to_string(&usage.values().collect::<Vec<_>>())
+                .map_err(|_| Error::InvalidUsage)?;
+        }
         let result = self
-            .apply(request, Some(usage))
+            .apply(request, "settle", &report)
             .await
-            .map_err(|error| match error {
-                ReserveError::Failed(error) => error,
-                ReserveError::Denied {
-                    recovery: Recovery::RefreshPlan,
-                    ..
-                } => Error::RevisionConflict,
-                ReserveError::Denied { .. } => Error::Backend,
-            })
+            .map_err(ReserveError::into_receipt_error)
             .and_then(|status| match status {
                 Status::Closed(result) => Ok(result),
                 Status::Open { .. } => Err(Error::Backend),

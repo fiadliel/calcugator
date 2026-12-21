@@ -89,7 +89,7 @@ def row(
 
 @dataclass(frozen=True, slots=True)
 class Request:
-    """Keep these bytes and the original ID across reserve and settle retries."""
+    """Keep these bytes and the original ID across reservation, renewal and settlement retries."""
 
     issued_ms: int
     nonce: int
@@ -170,7 +170,7 @@ class Store:
         args.append("observe")
         operation = (
             op
-            if op in ("reserve", "settle", "sweep", "time")
+            if op in ("reserve", "renew", "settle", "sweep", "time")
             else ("read" if op in ("usage", "available", "report") else "admin")
         )
         start = perf_counter_ns()
@@ -244,6 +244,12 @@ class Store:
     def reserve(self, request: Request) -> Result:
         return self._apply(request, "reserve", "")
 
+    def renew(self, request: Request, lifetime_ms: int) -> Result:
+        """Extend an open lease to a target lifetime measured from admission."""
+        if type(lifetime_ms) is not int or not 1 <= lifetime_ms <= MAX_UNITS:
+            return "invalid_duration"
+        return self._apply(request, "renew", str(lifetime_ms))
+
     def settle(self, request: Request, usage: Mapping[str, int]) -> str:
         # Send an invalid report as empty so the store can still resolve expired or conflicting replays.
         valid = len(usage) == len(request.maxima) and all(
@@ -279,7 +285,7 @@ class Store:
             code = "settled"
         if code == "open":
             return {"open_ms": value}
-        if code in ("settled", "expired", "conflict", "unknown"):
+        if code in ("settled", "expired", "conflict", "unknown", "invalid_duration"):
             return code
         if code in ("invalid", "stale"):
             return "invalid_usage" if code == "invalid" else "outside_window"

@@ -146,6 +146,7 @@ struct Terms {
 enum Operation {
     Advance(u64),
     Reserve(String),
+    Renew(String, u64),
     Race(String, String),
     Settle(String, Amounts),
     Sweep(u16),
@@ -330,6 +331,12 @@ impl Scenario {
                         json!("advanced")
                     }
                     Operation::Reserve(name) => admission(store.reserve(&request(name)).await),
+                    Operation::Renew(name, ms) => admission(
+                        store
+                            .renew(&request(name), Duration::from_millis(*ms))
+                            .await
+                            .map_err(Into::into),
+                    ),
                     Operation::Race(a, b) => race(store, request(a), request(b)).await,
                     Operation::Settle(name, amounts) => store
                         .settle(&request(name), &self.amounts(amounts))
@@ -388,7 +395,9 @@ impl Scenario {
             let mut totals = BTreeMap::new();
             for event in events.try_iter() {
                 let key = match event.name {
-                    "attempt" if matches!(event.operation, "reserve" | "settle" | "sweep") => {
+                    "attempt"
+                        if matches!(event.operation, "reserve" | "renew" | "settle" | "sweep") =>
+                    {
                         assert!(event.elapsed.is_some());
                         format!("attempt.{}", event.operation)
                     }
@@ -409,10 +418,14 @@ fn suite() -> Suite {
     let mut suite: Suite = serde_json::from_str(include_str!("../spec/conformance.json")).unwrap();
     assert_eq!(suite.contract, "1.0");
     assert!(!suite.scenarios.is_empty());
-    let grants: Vec<Scenario> =
-        serde_json::from_str(include_str!("../spec/grant-finalization.json")).unwrap();
-    assert!(!grants.is_empty());
-    suite.scenarios.extend(grants);
+    for extension in [
+        include_str!("../spec/grant-finalization.json"),
+        include_str!("../spec/lease-renewal.json"),
+    ] {
+        let cases: Vec<Scenario> = serde_json::from_str(extension).unwrap();
+        assert!(!cases.is_empty());
+        suite.scenarios.extend(cases);
+    }
     suite
 }
 

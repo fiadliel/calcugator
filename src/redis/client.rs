@@ -51,7 +51,7 @@ impl Default for SettlementTiming {
 /// Share the client across requests to reuse a Redis timestamp for up to
 /// one second. Each reservation still has its own nonce.
 ///
-/// Run inside Tokio. Schedule [`RedisStore::sweep`] independently of requests.
+/// Run inside Tokio. Run [`RedisStore::run_sweeper`] independently of requests.
 /// If delivery fails or the runtime stops, expiry charges maximum usage
 /// and releases concurrency slots on sweep.
 pub struct RedisClient<K> {

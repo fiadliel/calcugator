@@ -20,7 +20,7 @@ session and its ledger operations so another coordinator can resume it.
 
 ## Return unused credits
 
-1. Stop dispatching work and call `admin.finalize_grant(&key).await?` in
+1. Stop dispatching work and sending heartbeats. Call `admin.finalize_grant(&key).await?` in
    Rust or `store.finalize_grant(name)` in Python. Use this operation
    **instead of** `close_allowance`. Ordinary closure allows automatic
    deletion. Finalization closes admission and retains the balance.

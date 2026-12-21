@@ -67,9 +67,10 @@ async fn replay_across_languages() {
     // Python already holds the only slot. A different ID would be denied.
     request.id.nonce = 42;
     assert_eq!(store.usage(&Provider).await.unwrap().available(), 0);
+    // The earlier heartbeat cannot shorten Python's 90-second target.
     assert!(matches!(
-        store.reserve(&request).await,
-        Ok(Status::Open { .. })
+        store.renew(&request, Duration::from_secs(45)).await,
+        Ok(Status::Open { remaining }) if remaining > Duration::from_secs(45)
     ));
     assert_eq!(store.settle(&request, &usage).await, Ok(Outcome::Settled));
     assert_eq!(store.usage(&Tenant).await.unwrap().available(), 4);

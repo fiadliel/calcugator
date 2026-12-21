@@ -47,7 +47,7 @@ the operation.
 | --- | --- | --- |
 | `MemoryClient::new` | Advances elapsed time before reserve and settlement. Sweeps up to four due records per admission. | Synchronous. Leases default to 60 seconds. |
 | `MemoryClient::manual` | `advance` moves both the store and dispatch clocks and sweeps up to 256 records. | Same as the automatic client. |
-| `redis::RedisClient::new` | Uses Redis time. Schedule `RedisStore::sweep` independently. | Spawns a Tokio task with two attempts of up to 350 ms each within 800 ms. |
+| `redis::RedisClient::new` | Uses Redis time. Run the [Redis sweeper](#redis-sweeper) independently. | Spawns a Tokio task with two attempts of up to 350 ms each within 800 ms. |
 
 Both clients support `reserve_one(key, amount)` for one bucket and one
 resource. The amount sets both the bucket debit and the dispatch limit.
@@ -357,6 +357,7 @@ work. The store controls the clock.
 | `QuotaStore` method | Result |
 | --- | --- |
 | `reserve` | Holds all payer maxima atomically. A denial leaves no record. A replay returns the remaining lifetime or the final outcome. |
+| `renew` | Extends an open lease to a target lifetime measured from admission. Returns the remaining time or terminal outcome. |
 | `settle` | Accepts usage for every original key, including zeroes. An invalid initial report leaves the lease open for correction. A conflicting replay fails. |
 | `sweep` | Processes a bounded number of due records. Expiry applies maximum usage and releases concurrency slots. |
 
@@ -367,6 +368,25 @@ time from the local start of the successful request. For `MemoryStore`
 it follows the manual clock. After expiry and before the replay cutoff,
 settlement returns `Outcome::Expired` even before the next sweep. At the
 cutoff, the store rejects the ID with `Error::OutsideWindow`.
+
+### Renew a long-running call
+
+Use the store API directly for renewable work. Keep the original
+`Request` and call `store.renew(&request, Duration::from_secs(30)).await?`
+before the current deadline. For example, with a 10-second lease, renewing
+at 7 seconds leaves 23 seconds. Retrying at 8 seconds leaves 22 seconds.
+Send a larger target for the next heartbeat. The maximum **total**
+lifetime is `MAX_LEASE_TTL` (4,294,967,295 ms).
+
+Continue only on `Status::Open`. Measure its remaining time from the
+monotonic start of the renewal call and allow for clock drift. If you lose
+the response, retry the same target while the last confirmed lease is safe.
+Stop the work if you can't confirm an extension in time. Stop heartbeats
+before settlement or grant finalization. Keep sweeping independently.
+
+The high-level clients use fixed deadlines. A separate store renewal
+doesn't refresh a remote `Lease::remaining()` or a local dispatch guard.
+See the [portable renewal rules](contract.md#optional-lease-renewal).
 
 ## Recovery hints
 
@@ -421,8 +441,8 @@ the process clears all balances and receipts.
 A reservation ID combines the backend's issue time in milliseconds with a
 unique 128-bit nonce. Keep both unchanged across retries. The first
 reservation must arrive within 60 seconds of issuance. Its lease starts
-when the store admits it and lasts for the requested TTL. A replay never
-extends the deadline.
+when the store admits it and initially lasts for the requested TTL.
+Only explicit renewal can extend the deadline.
 
 The store keeps the receipt until the later of the lease deadline and
 60 seconds after issuance. During that interval you can replay the
@@ -502,6 +522,58 @@ and failover are outside this experiment. Keep these keys exclusively
 owned by the script. Use sufficient memory and a no-eviction deployment.
 Losing keys or acknowledged writes invalidates the accounting guarantees.
 Script isolation does not roll back writes on a runtime error.
+
+## Redis sweeper
+
+Run `RedisStore::run_sweeper` independently of workers so abandoned leases
+release capacity even when no requests arrive. One driver per namespace
+is usually enough. Multiple drivers can safely share a namespace. Each
+adds Redis traffic. You can also schedule `RedisStore::sweep` yourself.
+
+With the `redis` feature enabled, pass the driver a future that completes
+when cleanup should stop. This example starts a task on the current Tokio
+runtime. Keep its handle and monitor its result while serving requests.
+
+```rust,no_run
+# #[cfg(feature = "redis")]
+# async fn example(store: std::sync::Arc<calcugator::redis::RedisStore>) -> Result<(), Box<dyn std::error::Error>> {
+use calcugator::redis::SweeperConfig;
+use tokio::sync::oneshot;
+
+let (stop, stopped) = oneshot::channel::<()>();
+let sweeper = tokio::spawn(async move {
+    store.run_sweeper(SweeperConfig::default(), async {
+        let _ = stopped.await;
+    }).await
+});
+
+// Serve requests, then stop admission and await client.shutdown().
+let _ = stop.send(());
+sweeper.await??;
+# Ok(())
+# }
+```
+
+The driver starts immediately. A full batch triggers another call after
+yielding to Tokio. A smaller batch starts the idle delay. Each driver
+awaits one call at a time.
+
+| `SweeperConfig` field | Default | Meaning |
+| --- | --- | --- |
+| `batch_size` | 256 | Positive record limit per script call. Redis caps larger values at 256. |
+| `interval` | 1 second | Delay after an empty or partial batch. |
+| `timeout` | 2 seconds | Time allowed per call, including connection setup. |
+
+Both durations accept 1 through 4,294,967,295 whole milliseconds.
+Transport failures and timeouts trigger a 100 ms delay that doubles up to
+5 seconds. A successful call resets the delay. Other errors stop the
+driver. Check [sweep telemetry](telemetry.md#event-fields) for failures.
+A timeout can hide a committed batch. The next call processes remaining
+work without repeating charges.
+
+Shutdown interrupts idle and retry delays. It waits for the current call
+to finish or time out, then returns without draining future expirations.
+Keep another driver running if leases can outlive this process.
 
 Redis keeps expired leases in a separate queue from terminal receipts
 and idle buckets. Each sweep processes due leases first, then spends the

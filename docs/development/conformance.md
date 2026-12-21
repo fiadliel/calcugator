@@ -81,6 +81,7 @@ same scenarios through redis-py and replay reservations between languages.
 | `advance` | Elapsed milliseconds | `advanced` after moving the clock without sweeping |
 | `reserve` | Request name | `{"open_ms":5000}` for 5 seconds remaining, a terminal outcome, a denial object or an error code |
 | `race` | Two request names | Start both together, wait for both, then place the open result first. Either worker can win. |
+| `renew` | Request name and target lifetime in milliseconds | Remaining time as for `reserve`, terminal outcome or error code |
 | `settle` | Request name and final payer amounts | Outcome or error code |
 | `sweep` | Positive batch limit | Check that the processed count is between zero and the limit. Return `swept`. Internal cleanup counts can differ. |
 | `report` | Array of payer names | [Live report](../reference/contract.md#live-reports) or `invalid_bucket` |
@@ -89,8 +90,9 @@ same scenarios through redis-py and replay reservations between languages.
 | `finalize` | Grant name | [Grant settlement](../reference/contract.md#optional-grant-finalization) or error code |
 | `create`, `close`, `retire` | Payer name | `active`, `closed`, `pending`, `retired` or error code |
 
-For the optional grant extension, append the [finalization scenarios](../../spec/grant-finalization.json)
-to the core scenarios and use the same epoch. Both repository runners do this.
+Append the [grant finalization](../../spec/grant-finalization.json) and
+[renewal](../../spec/lease-renewal.json) scenarios for extensions you
+support. Use the same epoch. Both repository runners test both extensions.
 
 Use [semantic result codes](../reference/contract.md#result-codes).
 A denial object contains `denied` and `payer`, plus `seconds` only for
@@ -103,7 +105,7 @@ shows the mapping. A Redis client should also run the
 Scenarios with a `telemetry` object specify optional event totals for an
 instrumented runner. Start with an empty buffer large enough for the
 scenario. After the last step, sum each [event count](../reference/telemetry.md#event-fields)
-by name. For attempts count only `attempt.reserve`, `attempt.settle` and
+by name. For attempts count only `attempt.reserve`, `attempt.renew`, `attempt.settle` and
 `attempt.sweep`. Group denials as `denied.reason.policy`. Compare totals
 without depending on delivery order. Runners without instrumentation
 can ignore this field.

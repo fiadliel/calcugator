@@ -40,6 +40,13 @@ and releases the slot. The call `store.report(["tenant", "provider"])`
 reads both payers at one instant. Use `report["as_of_ms"]` for the store
 timestamp and `report["payers"]` for the [live rows](../../docs/reference/contract.md#live-reports).
 
+## Renew a lease
+
+Keep the original request. Before its deadline, call
+`store.renew(request, 30_000)` to request 30 seconds in total from
+admission. Continue only if the result contains `open_ms`. Retry a lost
+response with the same target. See the [heartbeat and timing rules](../../docs/reference/quota.md#renew-a-long-running-call).
+
 ## Check the contract
 
 In the same terminal, run the formatting, lint, type and behavioral checks.
@@ -48,7 +55,7 @@ In the same terminal, run the formatting, lint, type and behavioral checks.
 mise run check
 ```
 
-Expect 13 passing tests. The [Python runner](test_contract.py) uses the
+Expect all tests to pass. The [Python runner](test_contract.py) uses the
 same [scenarios](../../spec/conformance.json) and
 [wire vector](../../spec/redis-reservation.json) as Rust. It advances the
 clock only in fresh test namespaces.

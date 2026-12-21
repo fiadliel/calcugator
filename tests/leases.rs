@@ -38,6 +38,43 @@ fn request(id: u128, tenant: u8) -> Request<Key> {
 const ONE: NonZeroUsize = NonZeroUsize::MIN;
 
 #[test]
+fn renewal_retries_preserve_the_admission_clock() {
+    block_on(async {
+        let store = MemoryStore::default();
+        let req = request(1, 1);
+        assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+        assert_eq!(
+            store.renew(&req, Duration::from_nanos(1)).await,
+            Err(Error::InvalidDuration)
+        );
+        let target = Duration::from_secs(4);
+        drop(store.renew(&req, target));
+        assert_eq!(store.local_remaining(req.id), Some(req.ttl));
+        {
+            let mut lost = std::pin::pin!(async {
+                assert!(matches!(
+                    store.renew(&req, target).await,
+                    Ok(Status::Open { .. })
+                ));
+                pending::<()>().await;
+            });
+            assert!(poll!(&mut lost).is_pending());
+        }
+        store.advance(req.ttl).unwrap();
+        assert_eq!(store.sweep(ONE).await, Ok(0));
+        assert_eq!(
+            store.renew(&req, target).await,
+            Ok(Status::Open { remaining: req.ttl })
+        );
+        store.advance(req.ttl).unwrap();
+        assert_eq!(
+            store.renew(&req, target).await,
+            Ok(Status::Closed(Outcome::Expired))
+        );
+    });
+}
+
+#[test]
 fn lost_replies_do_not_repeat_debits_extend_leases_or_refund_twice() {
     block_on(async {
         let store = MemoryStore::default();
@@ -290,6 +327,14 @@ fn ambiguous_reserve_then_denial_never_permits_a_new_fallback_id() {
                     recovery: Recovery::WaitForCapacity,
                 }
             }))
+        }
+
+        fn renew(
+            &self,
+            _: &Request<Key>,
+            _: Duration,
+        ) -> impl Future<Output = Result<Status, Error>> + Send {
+            std::future::ready(Err(Error::Unknown))
         }
 
         fn settle(

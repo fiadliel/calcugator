@@ -23,11 +23,15 @@ def exchange(namespace: str, issued_ms: int) -> None:
             raise RuntimeError("Missing Rust hold")
         if "open_ms" not in store.reserve(rust):
             raise RuntimeError("Could not replay Rust reservation")
+        if "open_ms" not in store.renew(rust, 90_000):
+            raise RuntimeError("Could not renew Rust reservation")
         if store.settle(rust, {"tenant:ø": 3, "provider": 1}) != "settled":
             raise RuntimeError("Could not settle Rust reservation")
         python = store.request(amounts, 30_000, issued_ms=issued_ms, nonce=42)
         if "open_ms" not in store.reserve(python):
             raise RuntimeError("Could not create Python reservation")
+        if "open_ms" not in store.renew(python, 90_000):
+            raise RuntimeError("Could not renew Python reservation")
 
 
 if __name__ == "__main__":

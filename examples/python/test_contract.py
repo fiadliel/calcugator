@@ -17,6 +17,7 @@ from telemetry import OpenTelemetryMetrics, Telemetry
 
 SUITE = json.loads((ROOT / "spec/conformance.json").read_text(encoding="utf-8"))
 GRANTS = json.loads((ROOT / "spec/grant-finalization.json").read_text(encoding="utf-8"))
+RENEWALS = json.loads((ROOT / "spec/lease-renewal.json").read_text(encoding="utf-8"))
 VECTOR = json.loads((ROOT / "spec/redis-reservation.json").read_text(encoding="utf-8"))
 
 
@@ -42,7 +43,7 @@ def race(store: Store, first: Request, second: Request) -> list:
 
 
 @pytest.mark.parametrize(
-    "case", SUITE["scenarios"] + GRANTS, ids=lambda case: case["name"]
+    "case", SUITE["scenarios"] + GRANTS + RENEWALS, ids=lambda case: case["name"]
 )
 def test_scenario(client: Redis, case: dict[str, Any]) -> None:
     assert SUITE["contract"] == "1.0"
@@ -78,6 +79,8 @@ def test_scenario(client: Redis, case: dict[str, Any]) -> None:
                 actual = "advanced"
             case "reserve":
                 actual = store.reserve(requests[args])
+            case "renew":
+                actual = store.renew(requests[args[0]], args[1])
             case "settle":
                 actual = store.settle(requests[args[0]], args[1])
             case "race":
@@ -107,7 +110,7 @@ def test_scenario(client: Redis, case: dict[str, Any]) -> None:
         for event in telemetry.drain():
             label = event.name
             if label == "attempt":
-                if event.operation not in {"reserve", "settle", "sweep"}:
+                if event.operation not in {"reserve", "renew", "settle", "sweep"}:
                     continue
                 assert event.elapsed_ns is not None
                 label = f"attempt.{event.operation}"

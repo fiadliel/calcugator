@@ -214,10 +214,11 @@ fn interrupt(caller: &mut UnixStream, backend: &Path, op: &str, point: Cut) {
             let Value::Array(fields) = response else {
                 panic!("script failed: {response:?}")
             };
-            let expected = if op == "reserve" {
-                "reserved"
-            } else {
-                "committed"
+            let expected = match op {
+                "reserve" => "reserved",
+                "settle" => "committed",
+                "sweep" => "swept",
+                _ => panic!("unexpected operation {op}"),
             };
             assert_eq!(fields[0], Value::BulkString(expected.as_bytes().to_vec()));
             return;

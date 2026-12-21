@@ -27,6 +27,18 @@ impl<K> ReserveError<K> {
         }
     }
 
+    // Operations on a receipt never make admission decisions.
+    pub(crate) fn into_receipt_error(self) -> Error {
+        match self {
+            Self::Failed(error) => error,
+            Self::Denied {
+                recovery: Recovery::RefreshPlan,
+                ..
+            } => Error::RevisionConflict,
+            Self::Denied { .. } => Error::Backend,
+        }
+    }
+
     /// The payer that determined the denial, if known.
     pub fn payer(&self) -> Option<&K> {
         match self {
@@ -104,7 +116,7 @@ pub enum Error {
     Closed,
     /// A replay changed the original terms or the accepted usage report.
     Conflict,
-    /// A settlement has no matching reservation.
+    /// A renewal or settlement has no matching reservation.
     Unknown,
     /// The lease duration is zero or cannot be represented.
     InvalidDuration,

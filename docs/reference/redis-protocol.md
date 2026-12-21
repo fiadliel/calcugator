@@ -45,6 +45,7 @@ milliseconds. Except for `usage` and `report`, the reply is an array of a string
 | --- | --- | --- | --- | --- | --- | --- |
 | `time` | – | – | – | – | – | `time`, store Unix milliseconds |
 | `reserve` | ID | issued ms | TTL ms | rows | – | `open`, remaining milliseconds |
+| `renew` | ID | issued ms | original TTL ms | original rows | target lifetime ms | `open`, remaining milliseconds |
 | `settle` | ID | issued ms | TTL ms | original rows | usage | `settled` |
 | `available` | – | – | – | default row | – | `available`, free units |
 | `report` | – | – | – | default rows | – | [Multi-payer report](#multi-payer-report) |
@@ -114,7 +115,7 @@ The `usage` operation returns four elements in one atomic read. See
 
 ## Payer rows
 
-Reject empty payer sets in the binding before sending a reserve or
+Reject empty payer sets in the binding before sending a reserve, renew or
 settle operation. Return `invalid_bucket`. Send a UTF-8 JSON array of
 arrays, even for one payer. Use compact JSON
 without spaces or optional escapes. For Python's JSON encoder, use
@@ -165,6 +166,15 @@ and inspection calls set the debit to zero.
    issuance plus 60000 ms and the lease deadline. Keep provider retries
    separate from accounting retries.
 
+## Renew a lease
+
+Send the original reserve arguments with argument 1 set to `renew` and
+argument 6 set to the target total lifetime in decimal milliseconds.
+Validate the [lifetime limits](contract.md#optional-lease-renewal) in the
+binding. A retry uses identical arguments. The script updates the record
+and expiry queue atomically. Use a script revision that supports renewal
+on every caller before sending this operation.
+
 ## Other reservation replies
 
 For denials, `index` identifies the decisive payer starting at 1. A denial
@@ -178,7 +188,8 @@ creates no receipt. Zero means no payer applies.
 | `settled`, `expired` | Terminal outcome. Expiry retains the maximum debit. |
 | `invalid` | Correct the usage report while the lease is open. |
 | `conflict` | The replay changed the payload, TTL or accepted report. |
-| `unknown` | Settlement has no matching receipt within the first-use window. |
+| `invalid_duration` | Renewal lifetime is outside the supported range. |
+| `unknown` | Renewal or settlement has no matching receipt within the first-use window. |
 | `stale` | The ID is outside its valid time range. |
 
 Stop work on an unknown reply, script error or unresolved transport failure.

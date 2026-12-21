@@ -334,6 +334,13 @@ if op == 'available' or op == 'usage' then
     end
     return {'available',math.max(0,b.cap-b.held-b.spent),0}
 end
+local lifetime
+if op == 'renew' then
+    lifetime = tonumber(report)
+    if not lifetime or lifetime < 1 or lifetime > 4294967295 or lifetime % 1 ~= 0 then
+        return {'invalid_duration',0,0}
+    end
+end
 local cutoff = tonumber(issued) + tonumber(window)
 local raw = redis.call('HGET',records,id)
 if raw then
@@ -345,7 +352,13 @@ if raw then
         return {'settled',0,0}
     end
     if now >= r.deadline then return {'expired',0,0} end
-    if op == 'reserve' then return {'open',r.deadline-now,0} end
+    if op == 'renew' and r.admitted + lifetime > r.deadline then
+        r.deadline = r.admitted + lifetime
+        r.cutoff = math.max(r.cutoff,r.deadline)
+        redis.call('HSET',records,id,cjson.encode(r))
+        redis.call('ZADD',deadlines,r.deadline,id)
+    end
+    if op == 'reserve' or op == 'renew' then return {'open',r.deadline-now,0} end
     local ok, usage = pcall(cjson.decode,report)
     if not ok or type(usage) ~= 'table' then return {'invalid',0,0} end
     local valid,tracks,refunds = close(r,usage)
@@ -361,7 +374,7 @@ end
 -- Only an existing record extends the first-use window. Never trust a
 -- replay's proposed TTL when deciding whether an absent ID is still fresh.
 if now < tonumber(issued) or now >= cutoff then return {'stale',0,0} end
-if op == 'settle' then return {'unknown',0,0} end
+if op ~= 'reserve' then return {'unknown',0,0} end
 local changes = {}
 -- Return the first decisive payer in request order. The third reply
 -- element is its one-based index. Zero means no payer is attributable.

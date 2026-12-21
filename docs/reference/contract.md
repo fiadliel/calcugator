@@ -156,6 +156,27 @@ because a replay succeeded. Enforce [dispatch maxima](quota.md#reservation-lifec
 at the provider. Redis and other asynchronous clients can have pending
 reports after the caller releases a reservation.
 
+## Optional lease renewal
+
+Use this [extension](../../spec/lease-renewal.json) when the same worker
+needs more time for work already admitted. Send the original request,
+including the original TTL, and a **target total lifetime** of 1 through
+4,294,967,295 whole milliseconds from admission. Reject other targets with
+`invalid_duration`. Never use the ID issuance time as the admission time.
+
+Apply the same identity, cutoff, conflict and terminal checks as for a
+reserve replay. An absent ID within the first-use window returns `unknown`.
+Only an open lease can change. In one atomic operation, set the deadline
+to the later of its current value and `admission_ms + target_ms`, update
+the expiry index and recompute the replay cutoff. Return the remaining
+milliseconds. Duplicate and out-of-order targets cannot add time twice
+or shorten a lease. Settlement still uses the original request.
+
+Renewal preserves the original debits and window attribution. It grants
+no additional dispatch or units. Plan changes and grant closure leave
+existing leases renewable, so stop heartbeats when draining a session.
+Settlement and expiry prevent all further extensions.
+
 ## Result codes
 
 These are semantic names for adapters. A binding can use different
