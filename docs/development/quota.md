@@ -55,6 +55,79 @@ issuing work for cancelled sessions and keep session IDs unique.
 The final steps [close and retire the allowance](../reference/quota.md#close-and-retire-an-allowance)
 while checking that settlement and expiry still release provider slots.
 
+## Check attached renewal
+
+The [renewal model](../../spec/Renewal.tla) follows one worker with two
+leases admitted one tick apart. Each starts with two ticks of lifetime.
+The worker can request a total lifetime of two to four ticks, stop after
+either call, lose a reply or receive it after time advances. The store
+can expire a lease before the worker gets its reply.
+
+From `spec/`, run the model with TLC 2.19.
+
+```sh
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" Renewal
+```
+
+TLC checks **2,261 distinct states**. It compares each deadline with
+the largest committed target from admission. It checks that expiry
+prevents renewal even before cleanup and that a worker with more than
+one tick of dispatch time on both leases still holds both at the store.
+Fair clock advancement and sweeping eventually reclaim both holds.
+
+To reproduce a fault, insert `-config FILE` before `Renewal`. Expect the
+named invariant or action property to fail.
+
+| File | Check | Fault |
+| --- | --- | --- |
+| `RenewRelative.cfg` | `TargetBound` | Calculate the deadline from the retry time. |
+| `RenewPartial.cfg` | `SafeDispatch` | Apply the first lease's confirmation to both handles. |
+| `RenewRevive.cfg` | `NoRevival` | Accept a renewal exactly at expiry. |
+
+The model assumes a common clock and one outstanding heartbeat. It checks
+dispatch eligibility at every state. The [Redis failure tests](failures.md)
+exercise overlapping replies and clock jumps. The [portable scenarios](../../spec/lease-renewal.json)
+also cover receipt retention after an extension.
+
+## Check overage settlement and finalization
+
+The [grant settlement model](../../spec/GrantSettlement.tla) starts with
+an active grant of four units and a possible plan increase to six.
+Two requests reserve two units each. A third reserves zero units. Each
+also needs a slot. Reports can charge up to six units, and the store
+can represent at most seven spent plus held units. An expired request
+charges its reservation. The coordinator can close admission at any time.
+
+```sh
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" GrantSettlement
+```
+
+TLC checks **72,280 distinct states**. It reconstructs charges from
+per-request history, checks the capacity available at each admission
+and verifies that a final total stays stable through receipt cleanup.
+A zero-unit request can still own a slot after the total becomes final.
+Even then, its receipt prevents retirement.
+
+Insert `-config FILE` before `GrantSettlement` to reproduce each failure.
+
+| File | Check | Fault |
+| --- | --- | --- |
+| `SettlementClamp.cfg` | `Accounted` | Discard spending above the ceiling. |
+| `SettlementDouble.cfg` | `Accounted` | Charge an accepted report a second time. |
+| `SettlementOverflow.cfg` | `Accounted` | Accept six spent units while two remain held. |
+| `SettlementIgnoreDebt.cfg` | `Admission` | Admit new positive work while spending exceeds capacity. |
+| `SettlementChargeZero.cfg` | `FinalStable` | Charge a zero-unit lease after the coordinator reads the final total. |
+| `SettlementAutoForget.cfg` | `Handoff` | Delete the grant before external confirmation. |
+| `SettlementEarlyRetire.cfg` | `Handoff` | Retire while a receipt still pins the grant. |
+
+Eventual retirement assumes fair clock advancement, expiry, cleanup,
+finalization, external confirmation and retirement attempts. The
+[coordinator](../how-to/ledger.md) must wait for confirmation. Calcugator
+can't verify the ledger write. The model treats each store update as
+atomic and abstracts rejected calls and ordinary retries as unchanged
+state. Use the [overage scenarios](../../spec/overage.json) to check
+result codes, strict and actual report conflicts, refill and windows.
+
 ## Check allowance retirement
 
 Run the [allowance model](../../spec/Allowances.tla)
