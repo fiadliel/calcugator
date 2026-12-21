@@ -261,6 +261,7 @@ impl Telemetry {
                 Policy::Grant { .. } => "grant",
                 Policy::Concurrent { .. } => "concurrent",
                 Policy::TokenBucket { .. } => "token",
+                Policy::ScheduledWindow { .. } => "scheduled",
                 Policy::FixedWindow { .. } => "window",
                 Policy::SlidingWindow { .. } => "sliding",
             };

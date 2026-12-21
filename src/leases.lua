@@ -1,5 +1,5 @@
 -- All keys share one hash tag. Only this script owns their contents.
-local buckets, records, deadlines, clock, cleanup, configs, refs = unpack(KEYS)
+local buckets, records, deadlines, clock, cleanup, configs, refs, schedules = unpack(KEYS)
 local op, id, issued, ttl, payload, report, window = unpack(ARGV)
 -- Only instrumented callers request commit markers. Receipts never depend on this flag.
 local observe = ARGV[8] == 'observe'
@@ -26,8 +26,54 @@ local KEY, CAPACITY, RATE, DEBIT, KIND, PERIOD, OFFSET, REVISION, CHARGE = 1,2,3
 -- Key selects the plan and debit belongs to the request.
 local planFields = {CAPACITY, RATE, KIND, PERIOD, OFFSET, REVISION, CHARGE}
 
+-- Calendar fields are shared with Rust and Python. Only the publisher
+-- interprets the zone. The stored end remains authoritative until expiry.
+local PID, CADENCE, ZONE, START, ENDING, TOLERANCE = 1,2,3,5,6,7
+if op == 'read_schedule' then
+    return {'schedule',redis.call('HGET',schedules,id) or '',0}
+end
+if op == 'schedule' then
+    local candidate = cjson.decode(payload)
+    if candidate[START] >= candidate[ENDING] or candidate[ENDING] > 253402300799
+        or candidate[CADENCE] == '' or candidate[ZONE] == '' or candidate[4] == '' then
+        return {'incompatible',0,0}
+    end
+    local raw = redis.call('HGET',schedules,id)
+    if raw then
+        local old = cjson.decode(raw)
+        if candidate[CADENCE] ~= old[CADENCE] or candidate[ZONE] ~= old[ZONE]
+            or candidate[TOLERANCE] ~= old[TOLERANCE] then return {'incompatible',0,0} end
+        if candidate[PID] < old[PID] then return {'revision',0,0} end
+        if candidate[PID] == old[PID] then
+            if second >= old[ENDING] then return {'schedule_unavailable',0,0} end
+            return {'published',0,0}
+        end
+        if second < old[ENDING] or candidate[START] > second + old[TOLERANCE] then
+            return {'incompatible',0,0}
+        end
+        candidate[START] = math.max(old[ENDING], math.min(candidate[START],second))
+    end
+    if candidate[START] > second or candidate[ENDING] <= second then return {'incompatible',0,0} end
+    redis.call('HSET',schedules,id,cjson.encode(candidate))
+    return {'published',0,0}
+end
+local calendars = {}
 local function boundary(p, tick)
+    if p[KIND] == 'scheduled' then
+        local key = p[PERIOD]
+        if not calendars[key] then
+            local raw = redis.call('HGET',schedules,key)
+            if not raw then return nil end
+            calendars[key] = cjson.decode(raw)
+        end
+        local active = calendars[key]
+        if tick >= active[START] and tick < active[ENDING] then return active[ENDING] end
+        return nil
+    end
     return tick + p[PERIOD] - ((tick - p[OFFSET]) % p[PERIOD])
+end
+local function uncovered(p)
+    return p[KIND] == 'scheduled' and not boundary(p,second)
 end
 -- Published plans outlive idle balances. Only new admission checks the
 -- expected plan. Settlement uses today's refill rate and the original debit.
@@ -55,49 +101,163 @@ local function expiry(p, admitted)
     local width = period/p[OFFSET]
     return math.ceil(admitted/width)*width + period
 end
--- Each slice contains expiry, total debit and the part still held.
-local function rotate(b)
-    local active = {}
-    for _,slice in ipairs(b.slices or {}) do
-        if slice[1] > now then
-            active[#active+1] = slice
-        else
-            b.spent = b.spent - (slice[2] - slice[3])
-            b.held = b.held - slice[3]
+-- Sliding storage. Keep sparse JSON triples and use a MessagePack
+-- ring for dense windows. A partial slice can leave both endpoints live.
+local function width(b) return b.period*1000/b.offset end
+local function slot(b,index) return 1+2*(index % (b.offset+1)) end
+local function firstAt(b)
+    if b.first then return b.first*width(b) end
+    return b.slices and b.slices[1] and b.slices[1][1] or 0
+end
+local function lastAt(b)
+    if b.last then return b.last*width(b) end
+    return b.slices[#b.slices][1]
+end
+
+local function decodeBucket(raw)
+    -- JSON buckets always start with '{'. MessagePack maps never do.
+    if string.byte(raw) == 123 then return cjson.decode(raw) end
+    return cmsgpack.unpack(raw)
+end
+
+local function toRing(b)
+    local cells = {}
+    for i=1,2*(b.offset+1) do cells[i] = 0 end
+    local w = width(b)
+    for _,s in ipairs(b.slices) do
+        local i = slot(b,s[1]/w)
+        cells[i],cells[i+1] = s[2],s[3]
+    end
+    b.first,b.last = b.slices[1][1]/w,b.slices[#b.slices][1]/w
+    b.count,b.cells = #b.slices,cells
+    b.slices = nil
+end
+
+local function toSparse(b)
+    b.slices = {}
+    for index=b.first,b.last do
+        local i = slot(b,index)
+        if b.cells[i] > 0 then
+            b.slices[#b.slices+1] = {index*width(b),b.cells[i],b.cells[i+1]}
         end
     end
-    b.slices = active
+    b.cells,b.count,b.first,b.last = nil,nil,nil,nil
 end
+
+local function encodeBucket(b)
+    if b.kind ~= 'sliding' then return cjson.encode(b) end
+    -- Hysteresis around the measured ~1/8 crossover (bench/crossover.md).
+    -- For fewer than 12 slices, keep a promoted ring until it empties.
+    if b.cells then
+        if b.count*12 <= b.offset then toSparse(b) end
+    elseif #b.slices*6 >= b.offset then
+        toRing(b)
+    end
+    if b.cells then return cmsgpack.pack(b) end
+    return cjson.encode(b)
+end
+
+local function trim(b)
+    if b.count == 0 then
+        b.first,b.last = nil,nil
+        return
+    end
+    while b.cells[slot(b,b.first)] == 0 do b.first = b.first+1 end
+    while b.cells[slot(b,b.last)] == 0 do b.last = b.last-1 end
+end
+
+local function rotate(b)
+    if not b.cells and not b.slices then b.slices = {} end
+    local first = firstAt(b)
+    if first == 0 or first > now then return end
+    if lastAt(b) <= now then
+        b.spent,b.held,b.slices = 0,0,{}
+        b.cells,b.count,b.first,b.last = nil,nil,nil,nil
+    elseif b.cells then
+        local through = math.floor(now/width(b))
+        for index=b.first,through do
+            local i = slot(b,index)
+            if b.cells[i] > 0 then
+                b.spent = b.spent-(b.cells[i]-b.cells[i+1])
+                b.held = b.held-b.cells[i+1]
+                b.cells[i],b.cells[i+1] = 0,0
+                b.count = b.count-1
+            end
+        end
+        b.first = through+1
+        trim(b)
+    else
+        local active = {}
+        for _,s in ipairs(b.slices) do
+            if s[1] <= now then
+                b.spent = b.spent-(s[2]-s[3])
+                b.held = b.held-s[3]
+            else
+                active[#active+1] = s
+            end
+        end
+        b.slices = active
+    end
+end
+
 local function debit(b,p)
     local at = expiry(p,now)
+    b.held = b.held+p[DEBIT]
+    if b.cells then
+        b.last = at/width(b)
+        local i = slot(b,b.last)
+        if b.cells[i] == 0 then b.count = b.count+1 end
+        b.cells[i] = b.cells[i]+p[DEBIT]
+        b.cells[i+1] = b.cells[i+1]+p[DEBIT]
+        return
+    end
     local last = b.slices[#b.slices]
     if last and last[1] == at then
-        last[2] = last[2] + p[DEBIT]
-        last[3] = last[3] + p[DEBIT]
+        last[2] = last[2]+p[DEBIT]
+        last[3] = last[3]+p[DEBIT]
     else
         b.slices[#b.slices+1] = {at,p[DEBIT],p[DEBIT]}
     end
-    b.held = b.held + p[DEBIT]
 end
+
 local function releaseSlice(b,p,admitted,used)
     local at = expiry(p,admitted)
     if at <= now then return end
-    for i,slice in ipairs(b.slices) do
-        if slice[1] == at and slice[3] >= p[DEBIT] then
-            slice[2] = slice[2] - (p[DEBIT] - used)
-            slice[3] = slice[3] - p[DEBIT]
-            b.held = b.held - p[DEBIT]
-            b.spent = b.spent + used
-            if slice[2] == 0 then table.remove(b.slices,i) end
+    b.held = b.held-p[DEBIT]
+    b.spent = b.spent+used
+    if b.cells then
+        local i = slot(b,at/width(b))
+        if b.cells[i+1] < p[DEBIT] then error('missing sliding debit') end
+        b.cells[i] = b.cells[i]-p[DEBIT]+used
+        b.cells[i+1] = b.cells[i+1]-p[DEBIT]
+        if b.cells[i] == 0 then
+            b.count = b.count-1
+            trim(b)
+        end
+        return
+    end
+    for i,s in ipairs(b.slices) do
+        if s[1] == at and s[3] >= p[DEBIT] then
+            s[2] = s[2]-p[DEBIT]+used
+            s[3] = s[3]-p[DEBIT]
+            if s[2] == 0 then table.remove(b.slices,i) end
             return
         end
     end
     error('missing sliding debit')
 end
+
 local function delay(b,missing)
-    for _,slice in ipairs(b.slices) do
-        missing = missing - slice[2]
-        if missing <= 0 then return math.ceil((slice[1]-now)/1000) end
+    if b.cells then
+        for index=b.first,b.last do
+            missing = missing-b.cells[slot(b,index)]
+            if missing <= 0 then return math.ceil((index*width(b)-now)/1000) end
+        end
+    else
+        for _,s in ipairs(b.slices) do
+            missing = missing-s[2]
+            if missing <= 0 then return math.ceil((s[1]-now)/1000) end
+        end
     end
     error('missing sliding counters')
 end
@@ -105,7 +265,7 @@ local function balance(p)
     local raw = redis.call('HGET',buckets,p[KEY])
     local b
     if raw then
-        b = cjson.decode(raw)
+        b = decodeBucket(raw)
         if b.cap ~= p[CAPACITY] or b.rate ~= p[RATE] or b.kind ~= p[KIND]
            or b.period ~= p[PERIOD] or b.offset ~= p[OFFSET] then error('bucket policy changed') end
     else
@@ -114,8 +274,8 @@ local function balance(p)
     end
     if b.kind == 'sliding' then
         rotate(b)
-    elseif b.kind == 'window' then
-        if second >= boundary(p,b.tick) then b.spent = 0; b.held = 0 end
+    elseif b.kind == 'window' or b.kind == 'scheduled' then
+        if second >= (boundary(p,b.tick) or 0) then b.spent = 0; b.held = 0 end
         b.reset = boundary(p,second)
     elseif b.kind == 'token' then
         b.spent = math.max(0, b.spent - (second-b.tick)*b.rate)
@@ -128,8 +288,8 @@ local function save(changes)
         -- Reservation IDs start with digits. Prefix bucket cleanup entries.
         local idle = 'b:'..name
         if b.kind == 'sliding' and b.held + b.spent > 0 then
-            redis.call('ZADD',cleanup,b.slices[#b.slices][1],idle)
-        elseif b.kind == 'window' and b.held + b.spent > 0 then
+            redis.call('ZADD',cleanup,lastAt(b),idle)
+        elseif b.reset and b.held + b.spent > 0 then
             redis.call('ZADD',cleanup,b.reset*1000,idle)
         elseif b.held == 0 and b.rate > 0 and b.spent > 0 then
             local full = b.tick + math.ceil(b.spent/b.rate)
@@ -138,7 +298,7 @@ local function save(changes)
             redis.call('ZREM',cleanup,idle)
         end
         if b.held + b.spent == 0 then redis.call('HDEL',buckets,name)
-        else redis.call('HSET',buckets,name,cjson.encode(b)) end
+        else redis.call('HSET',buckets,name,encodeBucket(b)) end
     end
 end
 local function allowance(p)
@@ -198,7 +358,7 @@ if op == 'create_grant' or op == 'finalize_grant' or op == 'close_allowance' or 
     if not closed then return {'incompatible',0,0} end
     if redis.call('HEXISTS',refs,p[KEY]) == 1 then return {'pending',0,0} end
     local raw = redis.call('HGET',buckets,p[KEY])
-    if raw and cjson.decode(raw).held ~= 0 then return {'pending',0,0} end
+    if raw and decodeBucket(raw).held ~= 0 then return {'pending',0,0} end
     redis.call('HDEL',buckets,p[KEY])
     redis.call('HSET',configs,p[KEY],'!')
     return {'retired',0,0}
@@ -244,7 +404,7 @@ local function close(r, usage)
     for i,p in ipairs(payers) do
         if allowance(p) then tracks = true end
         -- Admission time, not the cached ID timestamp, determines the window.
-        if p[DEBIT] > 0 and (p[KIND] ~= 'window' or second < boundary(p,r.opened)) then
+        if p[DEBIT] > 0 and ((p[KIND] ~= 'window' and p[KIND] ~= 'scheduled') or second < (boundary(p,r.opened) or 0)) then
             local b = balance(published(p) or p)
             if b.kind == 'sliding' then
                 releaseSlice(b,p,r.admitted,usage and usage[i] or p[DEBIT])
@@ -329,15 +489,15 @@ if op == 'report' then
     local rows = {}
     for i,p in ipairs(cjson.decode(payload)) do
         local plan, closed = published(p)
-        if closed or (p[KIND] == 'grant' and not plan) then
+        if closed or (p[KIND] == 'grant' and not plan) or uncovered(plan or p) then
             rows[i] = {'blocked',0,0,0,'',-1,0,0}
         else
             local effective = plan or p
             local b = balance(effective)
-            local first = b.slices and b.slices[1]
+            local first = b.kind == 'sliding' and firstAt(b) or 0
             rows[i] = {'balance', b.cap, b.spent, b.held,
                        effective[REVISION] or '', b.kind == 'token' and b.rate or -1,
-                       b.reset and b.reset*1000 or 0, first and first[1] or 0}
+                       b.reset and b.reset*1000 or 0, first}
         end
     end
     return {'report',now,rows}
@@ -345,7 +505,7 @@ end
 if op == 'available' or op == 'usage' then
     local p = cjson.decode(payload)[1]
     local plan, closed = published(p)
-    if closed or (p[KIND] == 'grant' and not plan) then
+    if closed or (p[KIND] == 'grant' and not plan) or uncovered(plan or p) then
         if op == 'usage' then return {'blocked',0,0,0} end
         return {'available',0,0}
     end
@@ -415,6 +575,9 @@ for i,p in ipairs(payers) do
 end
 if stale then return {'revision',0,stale} end
 for i,p in ipairs(payers) do
+    if uncovered(p) then return {'schedule_unavailable',second,i} end
+end
+for i,p in ipairs(payers) do
     if p[DEBIT] > p[CAPACITY] then return {'capacity',0,i} end
     if p[DEBIT] > 0 then
         local b = balance(p)
@@ -424,9 +587,9 @@ for i,p in ipairs(payers) do
             local seconds = 0
             if b.kind == 'sliding' then
                 seconds = delay(b,p[DEBIT]-free)
-            elseif b.rate == 0 and b.kind ~= 'window' and b.cap - b.spent < p[DEBIT] then
+            elseif b.rate == 0 and not b.reset and b.cap - b.spent < p[DEBIT] then
                 depleted = depleted or i
-            elseif b.kind == 'window' then
+            elseif b.reset then
                 seconds = b.reset-second
             elseif b.rate == 0 or p[DEBIT] > b.cap - b.held then
                 blocked = blocked or i -- Refill alone cannot cover all payers.
@@ -452,4 +615,5 @@ for _,p in ipairs(payers) do
 end
 redis.call('HSET',records,id,encoded)
 redis.call('ZADD',deadlines,deadline,id)
-return {observe and 'reserved' or 'open',deadline-now,0}
+-- Sample for the next ID only. The caller already owns this request's ID.
+return {observe and 'reserved' or 'open',deadline-now,report == 'sample' and now or 0}

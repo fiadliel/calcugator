@@ -27,7 +27,12 @@ pub const REPLAY_WINDOW: Duration = Duration::from_secs(60);
 /// Maximum total lifetime from admission, including renewals, in whole milliseconds.
 pub const MAX_LEASE_TTL: Duration = Duration::from_millis(u32::MAX as u64);
 
-pub(crate) fn validate_ttl(ttl: Duration) -> Result<(), Error> {
+/// Validate a lease lifetime or renewal target before contacting a store.
+///
+/// # Errors
+/// Returns [`Error::InvalidDuration`] unless the duration is a positive whole
+/// number of milliseconds within [`MAX_LEASE_TTL`].
+pub fn validate_ttl(ttl: Duration) -> Result<(), Error> {
     if ttl.is_zero() || ttl > MAX_LEASE_TTL || !ttl.subsec_nanos().is_multiple_of(1_000_000) {
         return Err(Error::InvalidDuration);
     }
@@ -70,7 +75,12 @@ pub(crate) fn extra_config<'a, K: Ord>(
 }
 
 impl<K: Bucket> Request<K> {
-    pub(crate) fn validate(&self) -> Result<(), ReserveError<K>> {
+    /// Check the common request shape. Stores must also validate supported
+    /// policies, numeric limits and published plans.
+    ///
+    /// # Errors
+    /// Rejects invalid lifetimes, empty amounts and plans for absent payers.
+    pub fn validate(&self) -> Result<(), ReserveError<K>> {
         validate_ttl(self.ttl)?;
         if self.amounts.is_empty() {
             return Err(Error::InvalidBucket.into());
@@ -321,7 +331,9 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
             Err(ReserveError::Failed(Error::Unavailable)) => {
                 started = std::time::Instant::now();
                 match store.reserve(&request).await {
-                    Err(ReserveError::Denied { .. }) => return Err(Error::Unavailable.into()),
+                    Err(ReserveError::Denied { .. } | ReserveError::Failed(Error::Overloaded)) => {
+                        return Err(Error::Unavailable.into());
+                    }
                     result => result?,
                 }
             }
@@ -421,14 +433,20 @@ impl<K> Drop for Lease<K> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Settlement {
+/// Selects the usage bounds and is part of an accepted settlement's identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settlement {
+    /// Every debit is bounded by the reservation.
     Strict,
+    /// Positive consumable debits may exceed their reserved maxima.
     Actual,
 }
 
 impl Settlement {
-    pub(crate) fn valid<K: Bucket>(
+    /// Check exact payer coverage and per-payer usage bounds. The store
+    /// still checks balance overflow and receipt replay precedence.
+    #[must_use]
+    pub fn valid<K: Bucket>(
         self,
         request: &Request<K>,
         usage: &BTreeMap<K, u64>,
@@ -509,6 +527,40 @@ impl<K: Bucket> MemoryStore<K> {
     /// Rejects closed, expired or invalid grants and unavailable accounting.
     pub fn create_grant(&self, key: K) -> Result<(), Error> {
         self.lock()?.buckets.create_grant(key)
+    }
+
+    /// Resolve missing or expired windows on the first new reservation.
+    ///
+    /// # Errors
+    /// Returns an error if accounting is unavailable.
+    #[cfg(feature = "calendar")]
+    pub fn with_calendar(
+        self,
+        id: u32,
+        calendar: crate::Calendar,
+    ) -> std::result::Result<Self, Error> {
+        self.lock()?.buckets.register_calendar(id, calendar)?;
+        Ok(self)
+    }
+
+    /// Read the authoritative UTC schedule, including its period ID and provenance.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    pub fn schedule(&self, id: u32) -> std::result::Result<Option<crate::Schedule>, Error> {
+        self.lock()?.buckets.schedule(id)
+    }
+
+    /// Publish a UTC window. The first proposal for an active period wins.
+    ///
+    /// # Errors
+    /// Rejects invalid windows, stale periods, premature rollover and store failures.
+    pub fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        self.lock()?.buckets.publish_schedule(id, schedule)
     }
 
     /// Publish a plan for future reservations. Existing leases keep their terms.

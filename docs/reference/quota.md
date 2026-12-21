@@ -9,33 +9,38 @@ tenant. A lease holds the reserved units until settlement or expiry.
 | Store limits | [Backend capabilities](#backend-capabilities), [clients](#clients), [live usage](#live-quota-usage) |
 | Budgets | [Policies](#bucket-policies), [plan changes](#tenant-plan-changes), [allowance retirement](#close-and-retire-an-allowance), [grants](#session-grants) |
 | Requests | [Reservations](#reservation-lifecycle), [leases](#lease-protocol), [recovery hints](#recovery-hints) |
-| Storage | [Memory](#memory-store), [replay window](#replay-window), [Redis](#redis-requirements), [sweeper](#redis-sweeper) |
+| Storage | [Memory](#memory-store), [replay window](#replay-window), [Redis](#redis-requirements), [PostgreSQL](postgres.md), [sweeper](#redis-sweeper) |
 
 ## Backend capabilities
 
+Choose a store by the policies and operations your application needs.
+The Rust `QuotaStore<K>` trait covers reservation, renewal, settlement and
+cleanup. `QuotaReporter<K>` reads live balances. Memory and Redis also
+provide `QuotaClient<K>` for dispatch and `QuotaAdmin<K>` for administration.
 Check `Capabilities::MEMORY.validate(policy)` or
-`Capabilities::REDIS.validate(policy)` at startup. Unsupported limits
-return `Error::InvalidBucket`. For generic administration, use
-`QuotaAdmin<K>::CAPABILITIES` and await `publish`. Use `QuotaClient<K>` in request
-handlers. The lower-level
-`QuotaStore<K>` protocol exposes reservation, renewal, settlement and cleanup.
+`Capabilities::REDIS.validate(policy)` at startup for those two stores.
+The [PostgreSQL store](postgres.md) accepts only static `Allowance` and
+`Concurrent` policies. It rejects unsupported policies with `Error::InvalidBucket`.
 
-| Limit | Memory | Redis |
-| --- | --- | --- |
-| Capacity, refill rate and debit | `u64::MAX` | `u32::MAX` |
-| Maximum spent plus held units | `u64::MAX` | 8,589,934,590 |
-| Maximum explicit sweep batch | Caller limit | 256 |
-| Exact sliding timestamps | Yes | No |
-| Rotating slices | Up to `u32::MAX` | Up to 256 |
-| Slice width resolution | Nanoseconds | Whole milliseconds |
+| Limit | Memory | Redis | PostgreSQL 19 |
+| --- | --- | --- | --- |
+| Capacity and debit | `u64::MAX` | `u32::MAX` | `u32::MAX` |
+| Refill rate | `u64::MAX` | `u32::MAX` | Unsupported |
+| Maximum spent plus held units | `u64::MAX` | 8,589,934,590 | 8,589,934,590 |
+| Maximum explicit sweep batch | Caller limit | 256 | 256 |
+| Exact sliding timestamps | Yes | No | No |
+| Rotating slices | Up to `u32::MAX` | Up to 256 | Unsupported |
+| Slice width resolution | Nanoseconds | Whole milliseconds | Unsupported |
+| Published calendar periods | Yes | Yes | No |
+| Direct charges with `consume` | No | No | Rust, allowances only |
 
 ## Clients
 
-Use `&impl QuotaClient<K>` to write one function for both backends.
+Use `&impl QuotaClient<K>` to write one function for memory and Redis.
 The trait provides `reserve_one`, `reserve` and `reserve_configured`.
 For code that also manages plans and allowances, use
 `&(impl QuotaClient<K> + QuotaAdmin<K>)`. The second bound adds `create_grant`,
-`publish`, `close_allowance`, `finalize_grant` and `retire_allowance`. Await these
+`publish`, `publish_schedule`, `close_allowance`, `finalize_grant` and `retire_allowance`. Await these
 methods in generic
 code. The concrete `MemoryClient` provides synchronous administration
 methods. These bounds restrict generic code. Both concrete clients still
@@ -91,7 +96,7 @@ reads three balances at once. A handler that only reads reports can take
 The report contains one store timestamp (`as_of_ms`) and a `payers` map.
 Read `row.usage.available()` for free units and `row.availability()` for
 the [one-unit availability state](contract.md#live-reports). Each row
-includes the published `revision`, token `refill_per_sec`, fixed-window
+includes the published `revision`, token `refill_per_sec`, fixed or scheduled window
 `reset_at_ms` and earliest rolling `next_expiry_ms` when applicable.
 A rolling expiry can release only part of a balance.
 
@@ -107,7 +112,7 @@ that same read. A concurrent reservation can change the balance immediately.
 | Snapshot | What you can report |
 | --- | --- |
 | `Usage::Balance { capacity, spent, held }` | Current limit, charges still counting against it, and outstanding debits. |
-| `Usage::Blocked` | Closed allowance or missing grant. Free capacity is zero. Read the balance before closing if you need a snapshot. |
+| `Usage::Blocked` | Closed allowance, missing grant or missing calendar coverage. Free capacity is zero. Read the balance before closing if you need a snapshot. |
 
 For a 10-credit allowance, reserving 5 shows 0 spent, 5 held and 5 free.
 After settlement at 3, the same payer shows 3 spent, 0 held and 7 free.
@@ -132,6 +137,7 @@ cap. Reserve both keys together and map each to `Charge::Meter(0)`.
 | `Allowance { capacity }` | Settlement returns unused units. Spent units stay spent for the lifetime of the store. |
 | `Grant { capacity, create_before_ms }` | An [explicit grant](#session-grants) spends like an allowance. Closed grants can be deleted completely. |
 | `TokenBucket { capacity, refill_per_sec }` | Each whole second restores spent units up to capacity minus outstanding holds. A zero rate disables refill. |
+| `ScheduledWindow { capacity, schedule }` | Each [published period](#calendar-quotas) starts a full balance. The schedule ID can be shared across payers. |
 | `FixedWindow { capacity, period_secs, offset_secs }` | Each boundary starts a full balance. The store attributes usage to the window in which it admitted the reservation. |
 | `SlidingWindow { capacity, period_secs, precision }` | Each debit ages out individually or with its time slice. |
 | `Concurrent { capacity }` | Settlement or an expiry sweep returns every reserved slot, regardless of reported usage. |
@@ -153,6 +159,83 @@ one slot per operation and use `Charge::Fixed`. A slot stays occupied until
 the store processes settlement or sweeps the expired lease. External work
 can continue after cancellation or expiry. Enforce provider deadlines
 separately if you need to bound work still running at the provider.
+
+### Calendar quotas
+
+Use a distinct schedule ID for each timezone, cadence and tolerance.
+Give every payer a separate bucket. A single publication covers all buckets
+referencing that schedule. A trusted publisher resolves dates to UTC Unix
+seconds. Sweepers and clients that only consume published periods need
+no timezone data.
+
+Enable the optional `calendar` feature for on-demand publication with
+Jiff 1 and bundled IANA data. Choose `Calendar::daily`, `weekly` (ISO Monday),
+`monthly` or `yearly`. The default tolerance is two hours.
+
+```rust
+# #[cfg(feature = "calendar")]
+# fn example<K: calcugator::Bucket>() -> Result<(), calcugator::Error> {
+use calcugator::{Calendar, MemoryStore};
+use std::time::Duration;
+let calendar = Calendar::monthly("Europe/Copenhagen")?
+    .with_tolerance(Duration::from_secs(7200))?;
+let store = MemoryStore::<K>::default().with_calendar(42, calendar)?;
+# Ok(())
+# }
+```
+
+Register the same ID as the payer's `ScheduledWindow` on `MemoryClient`,
+`MemoryStore` or `RedisStore`. For Redis, call `store.with_calendar(42, calendar)`
+before sharing the store with clients. New reservations trigger publication
+on first use and after expiry. Reads, replays and settlement never advance
+the period. During an active period the Redis store runs one reservation
+script. On a coverage miss it reads the stored window, proposes a period
+using the Redis clock and retries the same request. Each schedule gets at
+most one such attempt per call. Publication survives a subsequent denial.
+
+Use `calendar.window_at(unix_seconds)` to inspect a calculated window.
+For manual publication without the feature, construct the schedule directly.
+
+```rust
+use calcugator::{Policy, Schedule};
+let policy = Policy::ScheduledWindow { capacity: 100, schedule: 42 };
+let march = Schedule {
+    period_id: 202603,
+    period: "month".into(),
+    timezone: "Europe/Copenhagen".into(),
+    tzdb_version: "example".into(),
+    starts_at: 1_772_319_600,
+    ends_at: 1_774_994_400,
+    tolerance_secs: 7200,
+};
+```
+
+Call `publish_schedule(42, march)` on a store or client during March.
+Read `schedule(42)` for the accepted window. The store retains only the
+latest period. Use increasing IDs such as YYYYMMDD, ISO week-year and
+week number YYYYWW, YYYYMM or YYYY. The [Python helper](../../examples/python/calendar_windows.py)
+uses Monday for ISO weeks, the earlier ambiguous midnight and the first
+valid instant after a midnight gap. A skipped day has no budget.
+
+* The first window must contain store time in `[starts_at, ends_at)`.
+  Use whole seconds from 0 through 253402300799.
+* A repeat of the active ID with the same cadence, zone and tolerance
+  leaves the stored times, timezone database version and balances intact.
+  Older IDs return `RevisionConflict`.
+* Once the stored end passes, publish any higher ID with an end after now.
+  Its start can be at most `tolerance_secs` ahead of now. The store clamps
+  that start between the old end and now. A dormant calendar can skip
+  periods without accumulating unused capacity. Invalid proposals return
+  `InvalidBucket`. A changed timezone database release is allowed.
+* For example, if the old period ends at 22:00 UTC and updated rules put
+  the next start at 23:00, a two-hour tolerance allows the next period at
+  22:00. If updated rules say 21:00, the old balance still lasts until 22:00.
+
+Publish at rollover or on demand. Missing or expired coverage blocks
+usage reads and returns `Error::ScheduleUnavailable` on new admission.
+Reusing an expired ID cannot extend it. A retry hint points to the stored
+end and assumes a publisher will supply the next period. Replays and
+late settlement keep their original admission window.
 
 ### Sliding windows
 
@@ -427,7 +510,7 @@ return these details when available.
 | `RequestQuota` | Request more quota. Settled usage prevents admission. |
 | `ReduceRequest` | Lower the maximum to fit the payer's limit. |
 | `AllowanceClosed` | Stop issuing work for this key. |
-| `Backoff` | Pause before trying again. The service or lease is unavailable. |
+| `Backoff` | Pause before trying again. The store is overloaded or the service or lease is unavailable. |
 | `RefreshPlan` | Fetch the current plan before reserving again. |
 
 Both stores reject extra configuration keys before checking replay receipts
@@ -483,15 +566,25 @@ A sweep reclaims expired holds before removing idle receipts.
 
 ## Redis requirements
 
+Use [optional local limits](../how-to/overload.md) to bound concurrent
+Redis calls and queue delay while reserving capacity for completion and cleanup.
+
 For clients in other languages, see the [Redis protocol](redis-protocol.md).
 
 Enable the `redis` feature on `calcugator` and use a Tokio runtime with
 I/O and time enabled. Import `RedisClient`, `RedisStore`, `RedisConfig` and
 `RedisKey` from `calcugator::redis`.
 
-Share one `RedisClient` across requests to reuse a timestamp from Redis.
-Each reservation still gets a fresh random nonce. The client never
-advances the timestamp using its own clock.
+Share a `RedisStore` across clients. Each new admission returns Redis time
+for the next reservation. `RedisClient` automatically uses
+`RedisStore::issue_cached` with a fresh random nonce. The store reuses a
+sample for less than one second from the start of the Redis call. Cold
+and idle callers share a clock read. Use `RedisStore::issue` to explicitly
+read the clock. The store never advances a sample using local time.
+
+Keep the resulting ID for all retries, even if a newer timestamp becomes
+available. The lease lifetime starts at admission. See the [concurrent
+client measurements](../../bench/contention.md).
 
 Each `RedisStore` shares a multiplexed connection. Concurrent callers wait
 for the same connection attempt and receive its result. When a connection
@@ -543,13 +636,14 @@ old IDs. Large forward jumps can expire leases early. Allow for clock
 error when you set the dispatch margin.
 
 The keys for buckets, configs, records, deadlines, cleanup, clock and allowance
-receipt counts (`refs`) share the
+receipt counts (`refs`) plus shared calendars (`schedules`) share the
 `calcugator:{namespace}:v1:` prefix. The hash tag places them in one cluster
 slot so a global bucket can participate in every atomic reservation.
 Use the same script revision across clients sharing a namespace.
+See [sliding bucket storage](redis-protocol.md#sliding-bucket-storage).
 
-One primary executes all scripts for a namespace, including JSON encoding
-and decoding. Adding shards cannot increase throughput for a single hot
+One primary executes all scripts for a namespace, including JSON and MessagePack
+encoding and decoding. Adding shards cannot increase throughput for a single hot
 namespace. To spread load across primaries, give independent groups of
 payers separate namespaces. Keep payers that share a budget or need to
 reserve together in the same namespace.

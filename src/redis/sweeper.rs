@@ -137,7 +137,7 @@ impl RedisStore {
                         config.delay(config.interval, 120)
                     };
                 }
-                Err(Error::Unavailable) => {
+                Err(Error::Unavailable | Error::Overloaded) => {
                     backoff = retry_delay(backoff);
                     // Draw from a narrower range at the cap to avoid
                     // synchronizing retries by rounding them all down to 5s.

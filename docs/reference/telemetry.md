@@ -16,6 +16,13 @@ See [Measure refunds in Rust](../how-to/telemetry.md) for a complete example.
 The channel drops events when the buffer fills or the receiver disconnects.
 `Telemetry::dropped()` counts failed sends across clones.
 
+## Local overload
+
+Rust Redis and PostgreSQL stores with [limits](../how-to/overload.md)
+expose `load()` independently of the telemetry channel. Local queue
+rejections are counted separately from backend failures and payer
+denials. Redis attempt timing starts after permit acquisition.
+
 ## Redis cleanup backlog
 
 Use [sweep backlog snapshots](../how-to/sweep.md#check-whether-cleanup-is-keeping-up)

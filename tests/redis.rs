@@ -790,8 +790,9 @@ async fn protocol_reservation_and_live_usage() {
     let id = store.issue(42).await.unwrap();
     let command = |settle: bool| {
         let mut raw = redis::cmd("EVAL");
-        raw.arg(include_str!("../src/leases.lua")).arg(7);
-        for suffix in vector["keys"].as_array().unwrap() {
+        let keys = vector["keys"].as_array().unwrap();
+        raw.arg(include_str!("../src/leases.lua")).arg(keys.len());
+        for suffix in keys {
             raw.arg(format!(
                 "calcugator:{{{ns}}}:v1:{}",
                 suffix.as_str().unwrap()
@@ -905,4 +906,52 @@ async fn shadow_denial_leaves_redis_settlement_and_shutdown_intact() {
     assert_eq!(event.name, "shadow_denied");
     assert_eq!(event.policy, Some("concurrent"));
     assert_eq!(event.reason, Some("reduce_request"));
+}
+
+#[tokio::test]
+#[ignore = "requires CALCUGATOR_TEST_REDIS_URL"]
+async fn overload_preserves_completion_and_maintenance() {
+    let [store, _] = stores();
+    assert!(store.load().is_none());
+    let store = store
+        .with_limits(calcugator::load::StoreLimits {
+            foreground: 1,
+            completion: 1,
+            maintenance: 1,
+            max_queued: 0,
+            max_wait: Duration::ZERO,
+        })
+        .unwrap();
+    let first = request(store.issue(1).await.unwrap(), 1);
+    let next = request(store.issue(2).await.unwrap(), 2);
+    assert!(matches!(
+        store.reserve(&first).await,
+        Ok(Status::Open { .. })
+    ));
+    let mut read = Box::pin(store.usage(&Key(0)));
+    assert!(futures::poll!(&mut read).is_pending());
+    let err = store.reserve(&next).await.unwrap_err();
+    assert_eq!(err.recovery(), Some(Recovery::Backoff));
+    assert!(matches!(err, ReserveError::Failed(Error::Overloaded)));
+    assert!(matches!(
+        store.renew(&first, first.ttl).await,
+        Ok(Status::Open { .. })
+    ));
+    assert_eq!(
+        store.settle(&first, &first.amounts).await,
+        Ok(Outcome::Settled)
+    );
+    store.sweep_backlog().await.unwrap();
+    store.sweep(NonZeroUsize::MIN).await.unwrap();
+    let load = store.load().unwrap();
+    assert_eq!(
+        (load.foreground.in_flight, load.foreground.rejected),
+        (1, 1)
+    );
+    assert_eq!(
+        (load.completion.admitted, load.maintenance.admitted),
+        (2, 2)
+    );
+    read.await.unwrap();
+    assert_eq!(store.usage(&Key(0)).await.unwrap().available(), 2);
 }

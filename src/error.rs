@@ -27,8 +27,10 @@ impl<K> ReserveError<K> {
         }
     }
 
-    // Operations on a receipt never make admission decisions.
-    pub(crate) fn into_receipt_error(self) -> Error {
+    /// Convert a shared admission path's error for renewal or settlement.
+    /// A plan mismatch becomes [`Error::RevisionConflict`]. Other denials
+    /// cannot occur in a receipt operation and indicate a backend error.
+    pub fn into_receipt_error(self) -> Error {
         match self {
             Self::Failed(error) => error,
             Self::Denied {
@@ -110,6 +112,10 @@ pub enum Error {
     ClientClosed,
     /// Invalid local accounting or a poisoned lock.
     Internal,
+    /// Local execution capacity and queue budget were exhausted before dispatch.
+    Overloaded,
+    /// Store concurrency limits are invalid or exceed the available pool.
+    InvalidLimits,
     /// Backend failure, possibly after committing the change.
     Unavailable,
     /// Backend configuration, script or protocol failure. Do not retry automatically.
@@ -128,6 +134,8 @@ pub enum Error {
     InvalidBucket,
     /// The expected plan differs from the published plan.
     RevisionConflict,
+    /// No published UTC interval covers the admission instant.
+    ScheduleUnavailable,
     /// Usage omitted a payer, added a payer or exceeded the settlement limits.
     InvalidUsage,
 }
@@ -142,6 +150,8 @@ impl std::fmt::Display for Error {
             Self::AlreadyDispatched => "Reservation has already dispatched work",
             Self::ClientClosed => "Quota client has shut down",
             Self::Internal => "Quota accounting unavailable",
+            Self::Overloaded => "Local quota store capacity exhausted",
+            Self::InvalidLimits => "Invalid quota store concurrency limits",
             Self::Unavailable => "Quota store unavailable",
             Self::Backend => "Quota backend rejected the operation",
             Self::Closed => "Quota lease already closed",
@@ -150,6 +160,7 @@ impl std::fmt::Display for Error {
             Self::OutsideWindow => "Reservation outside replay window",
             Self::InvalidBucket => "Invalid quota bucket",
             Self::InvalidDuration => "Invalid lease duration",
+            Self::ScheduleUnavailable => "Quota schedule does not cover this instant",
             Self::RevisionConflict => "Quota plan revision conflict",
             Self::InvalidUsage => "Invalid quota usage report",
         })
@@ -163,7 +174,9 @@ impl Error {
     #[must_use]
     pub fn recovery(self) -> Option<Recovery> {
         match self {
-            Self::Unavailable | Self::Closed | Self::OutsideWindow => Some(Recovery::Backoff),
+            Self::Overloaded | Self::Unavailable | Self::Closed | Self::OutsideWindow => {
+                Some(Recovery::Backoff)
+            }
             Self::RevisionConflict => Some(Recovery::RefreshPlan),
             Self::AllowanceClosed => Some(Recovery::AllowanceClosed),
             _ => None,

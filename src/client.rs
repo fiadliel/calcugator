@@ -281,6 +281,50 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         Ok(self)
     }
 
+    /// Resolve missing or expired windows on the first new reservation.
+    ///
+    /// # Errors
+    /// Returns an error if accounting is unavailable.
+    #[cfg(feature = "calendar")]
+    pub fn with_calendar(
+        self,
+        id: u32,
+        calendar: crate::Calendar,
+    ) -> std::result::Result<Self, Error> {
+        self.local
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .buckets
+            .register_calendar(id, calendar)?;
+        Ok(self)
+    }
+
+    /// Read the authoritative UTC schedule, including its period ID and provenance.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    pub fn schedule(&self, id: u32) -> std::result::Result<Option<crate::Schedule>, Error> {
+        self.local
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .buckets
+            .schedule(id)
+    }
+
+    /// Publish a UTC window. The first proposal for an active period wins.
+    ///
+    /// # Errors
+    /// Rejects invalid windows, stale periods, premature rollover and store failures.
+    pub fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh().map_err(|_| Error::Unavailable)?;
+        local.buckets.publish_schedule(id, schedule)
+    }
+
     /// Publish a new plan for one key. An identical retry has no effect.
     /// Use [`Self::reserve_configured`] for subsequent requests to this key.
     ///
@@ -451,6 +495,14 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
 )]
 impl<K: Bucket + Send + Sync + 'static> QuotaAdmin<K> for MemoryClient<K> {
     const CAPABILITIES: Capabilities = Capabilities::MEMORY;
+    #[expect(clippy::unused_async_trait_impl, reason = "Publish on first poll")]
+    async fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        self.publish_schedule(id, schedule)
+    }
 
     async fn publish(&self, key: K, plan: BucketConfig) -> Result<(), Error> {
         self.publish(key, plan)

@@ -10,12 +10,14 @@ pub use sweeper::{SweepBacklog, SweeperConfig};
 use crate::{
     Bucket, BucketConfig, Capabilities, Charge, Error, GrantSettlement, Recovery, ReserveError,
     leases::{Outcome, QuotaStore, REPLAY_WINDOW, Request, ReservationId, Settlement, Status},
+    load::{Class, Limiter, StoreLimits, StoreLoad},
 };
 use redis::{Client, Script};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
-    time::Duration,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 /// Canonical payer identity, unique across all bucket types in a namespace.
@@ -24,11 +26,32 @@ pub trait RedisKey: Bucket {
     fn redis_key(&self) -> String;
 }
 
+// Reuse a Redis-issued lower bound, never extrapolate from a worker clock.
+// The lease starts at admission, independently of this timestamp.
+#[derive(Clone, Copy)]
+struct Sample {
+    started: Instant,
+    issued_ms: u64,
+}
+
+impl Sample {
+    fn fresh(self, now: Instant) -> bool {
+        now.duration_since(self.started) < Duration::from_secs(1)
+    }
+}
+
+type ClockRead = tokio::sync::OnceCell<Result<u64, Error>>;
+
 /// All operations run in a single Redis script in the namespace's hash slot.
 pub struct RedisStore {
+    limiter: Option<Box<Limiter>>,
     client: Client,
     connections: connection::Connections,
+    sample: Mutex<Option<Sample>>,
+    refresh: Mutex<Weak<ClockRead>>,
     script: Script,
+    #[cfg(feature = "calendar")]
+    calendars: BTreeMap<u32, crate::Calendar>,
     prefix: String,
     telemetry: crate::Telemetry,
 }
@@ -57,12 +80,44 @@ impl RedisStore {
             return Err(Error::InvalidBucket);
         }
         Ok(Self {
+            limiter: None,
             client: Client::open(url).map_err(|_| Error::Backend)?,
             connections: connection::Connections::default(),
+            sample: Mutex::default(),
+            refresh: Mutex::default(),
             script: Script::new(include_str!("leases.lua")),
             telemetry: crate::Telemetry::default(),
+            #[cfg(feature = "calendar")]
+            calendars: BTreeMap::new(),
             prefix: format!("calcugator:{{{namespace}}}:v1"),
         })
+    }
+
+    /// Bound concurrent calls and waiting tasks before sharing this store.
+    /// Each remote script call uses one permit, including client background work.
+    /// Without this option, the store applies no local limit.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidLimits`] for zero or excessive execution limits,
+    /// an unsupported queue size or an unrepresentable wait duration.
+    pub fn with_limits(mut self, limits: StoreLimits) -> Result<Self, Error> {
+        self.limiter = Some(Limiter::new(limits, usize::MAX)?);
+        Ok(self)
+    }
+
+    /// Read local queue and saturation metrics, if limits were enabled.
+    #[must_use]
+    pub fn load(&self) -> Option<StoreLoad> {
+        self.limiter.as_deref().map(Limiter::snapshot)
+    }
+
+    /// Resolve missing or expired windows on demand. Configure before
+    /// sharing the store with clients. Existing active windows always win.
+    #[cfg(feature = "calendar")]
+    #[must_use]
+    pub fn with_calendar(mut self, id: u32, calendar: crate::Calendar) -> Self {
+        self.calendars.insert(id, calendar);
+        self
     }
 
     /// Enable best-effort telemetry for this store and clients sharing it.
@@ -81,10 +136,36 @@ impl RedisStore {
     }
 
     async fn call(&self, args: [&str; 6]) -> Result<(String, u64, usize), Error> {
-        self.invoke(args).await
+        if args[0] != "reserve" {
+            return self.invoke(args).await;
+        }
+        // Only a new admission returns a clock sample. On denial the
+        // third field is still the payer index, including calendar misses.
+        let started = Instant::now();
+        let (code, value, third): (String, u64, u64) = self.invoke(args).await?;
+        if matches!(code.as_str(), "open" | "reserved") {
+            if third != 0 {
+                self.remember(Sample {
+                    started,
+                    issued_ms: third,
+                });
+            }
+            return Ok((code, value, 0));
+        }
+        Ok((
+            code,
+            value,
+            usize::try_from(third).map_err(|_| Error::Backend)?,
+        ))
     }
 
     async fn invoke<T: redis::FromRedisValue>(&self, args: [&str; 6]) -> Result<T, Error> {
+        let class = match args[0] {
+            "renew" | "settle" | "settle_actual" => Class::Completion,
+            "sweep" | "backlog" => Class::Maintenance,
+            _ => Class::Foreground,
+        };
+        let _permit = Limiter::enter(self.limiter.as_deref(), class).await?;
         let start = self.telemetry.start();
         let result = self.execute(args).await;
         if self.telemetry.enabled() {
@@ -132,6 +213,7 @@ impl RedisStore {
             "cleanup",
             "configs",
             "refs",
+            "schedules",
         ] {
             call.key(format!("{}:{suffix}", self.prefix));
         }
@@ -159,8 +241,122 @@ impl RedisStore {
     /// # Errors
     /// Returns a transport or backend error if the clock cannot be read.
     pub async fn issue(&self, nonce: u128) -> Result<ReservationId, Error> {
+        let started = Instant::now();
         let (_, issued_ms, _) = self.call(["time", "", "", "", "", ""]).await?;
+        self.remember(Sample { started, issued_ms });
         Ok(ReservationId { issued_ms, nonce })
+    }
+
+    fn remember(&self, sample: Sample) {
+        let mut slot = self
+            .sample
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none_or(|old| (old.issued_ms, old.started) < (sample.issued_ms, sample.started))
+        {
+            *slot = Some(sample);
+        }
+    }
+
+    fn cached_id(&self, nonce: u128) -> Option<ReservationId> {
+        let sample = (*self.sample.lock().ok()?)?;
+        sample.fresh(Instant::now()).then_some(ReservationId {
+            issued_ms: sample.issued_ms,
+            nonce,
+        })
+    }
+
+    /// Issue an ID using a Redis timestamp sampled less than a second ago.
+    /// New admissions refresh the sample. Cold or idle stores fetch Redis time.
+    /// Supply a unique nonce for each new request and retain the complete ID
+    /// for retries. Use [`Self::issue`] for an explicit clock read.
+    ///
+    /// # Errors
+    /// Returns a transport or backend error if a required clock read fails.
+    pub async fn issue_cached(&self, nonce: u128) -> Result<ReservationId, Error> {
+        if let Some(id) = self.cached_id(nonce) {
+            return Ok(id);
+        }
+        // Share failures as well as successes. A queue of sequential clock
+        // reads during an outage would multiply the reconnect backoff.
+        let read = {
+            let mut slot = self.refresh.lock().map_err(|_| Error::Internal)?;
+            if let Some(id) = self.cached_id(nonce) {
+                return Ok(id);
+            }
+            slot.upgrade()
+                .filter(|read| !read.initialized())
+                .unwrap_or_else(|| {
+                    let read = Arc::new(ClockRead::new());
+                    *slot = Arc::downgrade(&read);
+                    read
+                })
+        };
+        let issued_ms = *read
+            .get_or_init(|| async { self.issue(nonce).await.map(|id| id.issued_ms) })
+            .await;
+        Ok(ReservationId {
+            issued_ms: issued_ms?,
+            nonce,
+        })
+    }
+
+    /// Read the authoritative UTC schedule, including its period ID and provenance.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    pub async fn schedule(&self, id: u32) -> std::result::Result<Option<crate::Schedule>, Error> {
+        let (_, raw, _): (String, String, usize) = self
+            .invoke(["read_schedule", &id.to_string(), "", "", "", ""])
+            .await?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let (period_id, period, timezone, tzdb_version, starts_at, ends_at, tolerance_secs) =
+            serde_json::from_str(&raw).map_err(|_| Error::Backend)?;
+        Ok(Some(crate::Schedule {
+            period_id,
+            period,
+            timezone,
+            tzdb_version,
+            starts_at,
+            ends_at,
+            tolerance_secs,
+        }))
+    }
+
+    /// Publish a UTC window. The first proposal for an active period wins.
+    ///
+    /// # Errors
+    /// Rejects invalid windows, stale periods, premature rollover and store failures.
+    pub async fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        schedule.validate()?;
+        let payload = serde_json::to_string(&(
+            schedule.period_id,
+            schedule.period,
+            schedule.timezone,
+            schedule.tzdb_version,
+            schedule.starts_at,
+            schedule.ends_at,
+            schedule.tolerance_secs,
+        ))
+        .map_err(|_| Error::InvalidBucket)?;
+        match self
+            .call(["schedule", &id.to_string(), "", "", &payload, ""])
+            .await?
+            .0
+            .as_str()
+        {
+            "schedule_unavailable" => Err(Error::ScheduleUnavailable),
+            "published" => Ok(()),
+            "revision" => Err(Error::RevisionConflict),
+            "incompatible" => Err(Error::InvalidBucket),
+            _ => Err(Error::Backend),
+        }
     }
 
     /// Publish an immutable plan for one payer. Repeating the same plan is safe.
@@ -317,6 +513,49 @@ impl RedisStore {
         result
     }
 
+    #[cfg(feature = "calendar")]
+    async fn reserve_with_calendars<K: RedisKey + Sync>(
+        &self,
+        req: &Request<K>,
+        args: [&str; 6],
+    ) -> Result<(String, u64, usize), Error> {
+        let mut reply = self.call(args).await?;
+        // Never retry an ambiguous result here. Only a confirmed coverage
+        // miss permits publication and resubmission of the original bytes.
+        let mut attempted = BTreeSet::new();
+        while reply.0 == "schedule_unavailable" {
+            let key = req
+                .amounts
+                .keys()
+                .nth(reply.2.checked_sub(1).ok_or(Error::Backend)?)
+                .ok_or(Error::Backend)?;
+            let policy = req
+                .configs
+                .get(key)
+                .map_or_else(|| key.policy(), |c| c.policy);
+            let crate::Policy::ScheduledWindow { schedule, .. } = policy else {
+                return Err(Error::Backend);
+            };
+            let Some(calendar) = self.calendars.get(&schedule) else {
+                break;
+            };
+            if !attempted.insert(schedule) {
+                break;
+            }
+            let old = self.schedule(schedule).await?;
+            let now = reply.1;
+            if old.as_ref().is_none_or(|s| s.ends_at <= now) {
+                let proposal = calendar.proposal(now, old.as_ref())?;
+                match self.publish_schedule(schedule, proposal).await {
+                    Ok(()) | Err(Error::RevisionConflict) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            reply = self.call(args).await?;
+        }
+        Ok(reply)
+    }
+
     async fn apply<K: RedisKey + Sync>(
         &self,
         req: &Request<K>,
@@ -325,16 +564,22 @@ impl RedisStore {
     ) -> Result<Status, ReserveError<K>> {
         req.validate()?;
         let payload = encode(&req.amounts, &req.configs)?;
-        let (code, value, index) = self
-            .call([
-                operation,
-                &format!("{:020}:{:039}", req.id.issued_ms, req.id.nonce),
-                &req.id.issued_ms.to_string(),
-                &req.ttl.as_millis().to_string(),
-                &payload,
-                report,
-            ])
-            .await?;
+        let args = [
+            operation,
+            &format!("{:020}:{:039}", req.id.issued_ms, req.id.nonce),
+            &req.id.issued_ms.to_string(),
+            &req.ttl.as_millis().to_string(),
+            &payload,
+            report,
+        ];
+        #[cfg(feature = "calendar")]
+        let (code, value, index) = if operation == "reserve" && !self.calendars.is_empty() {
+            self.reserve_with_calendars(req, args).await?
+        } else {
+            self.call(args).await?
+        };
+        #[cfg(not(feature = "calendar"))]
+        let (code, value, index) = self.call(args).await?;
         // Lua indexes the encoded payers in the same order as the request.
         let denied = |recovery| {
             let key = index
@@ -365,6 +610,7 @@ impl RedisStore {
             "depleted" => denied(Recovery::RequestQuota),
             "capacity" => denied(Recovery::ReduceRequest),
             "closed" => denied(Recovery::AllowanceClosed),
+            "schedule_unavailable" => Err(Error::ScheduleUnavailable.into()),
             "revision" => denied(Recovery::RefreshPlan),
             "invalid_duration" => Err(Error::InvalidDuration.into()),
             "balance_overflow" => Err(Error::BalanceOverflow.into()),
@@ -426,6 +672,7 @@ fn encode<K: RedisKey>(
             } => ("grant", 0, create_before_ms, 0),
             Policy::Concurrent { .. } => ("concurrent", 0, 0, 0),
             Policy::TokenBucket { refill_per_sec, .. } => ("token", refill_per_sec, 0, 0),
+            Policy::ScheduledWindow { schedule, .. } => ("scheduled", 0, u64::from(schedule), 0),
             Policy::FixedWindow {
                 period_secs,
                 offset_secs,
@@ -498,6 +745,13 @@ impl<K: RedisKey + Send + Sync> crate::QuotaReporter<K> for RedisStore {
 
 impl<K: RedisKey + Send + Sync> crate::QuotaAdmin<K> for RedisStore {
     const CAPABILITIES: Capabilities = Capabilities::REDIS;
+    async fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        self.publish_schedule(id, schedule).await
+    }
 
     async fn publish(&self, key: K, plan: BucketConfig) -> Result<(), Error> {
         self.publish(key, plan).await
@@ -521,7 +775,14 @@ impl<K: RedisKey + Send + Sync> crate::QuotaAdmin<K> for RedisStore {
 
 impl<K: RedisKey + Send + Sync> QuotaStore<K> for RedisStore {
     async fn reserve(&self, request: &Request<K>) -> Result<Status, ReserveError<K>> {
-        let result = self.apply(request, "reserve", "").await;
+        let result = self.apply(request, "reserve", "sample").await;
+        // Never reissue this request. A later request may read the clock again.
+        if matches!(result, Err(ReserveError::Failed(Error::OutsideWindow)))
+            && let Ok(mut slot) = self.sample.lock()
+            && slot.is_some_and(|sample| sample.issued_ms == request.id.issued_ms)
+        {
+            *slot = None;
+        }
         self.telemetry.admission(&result);
         result
     }

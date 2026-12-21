@@ -31,7 +31,7 @@ pub enum Availability {
     Temporary,
     /// No units can return without a plan change or a new budget.
     Exhausted,
-    /// Closed allowance or missing grant.
+    /// Closed allowance, missing grant or absent schedule coverage.
     Closed,
 }
 
@@ -44,7 +44,7 @@ pub struct PayerReport {
     pub revision: Option<u64>,
     /// Token refill per whole second. Zero means refill is disabled.
     pub refill_per_sec: Option<u64>,
-    /// Next fixed-window boundary on the store clock.
+    /// Next fixed or scheduled boundary on the store clock.
     pub reset_at_ms: Option<u64>,
     /// Earliest active rolling debit expiry, rounded up to a millisecond.
     pub next_expiry_ms: Option<u64>,

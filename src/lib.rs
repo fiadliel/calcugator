@@ -28,12 +28,18 @@
 mod shadow;
 #[cfg(feature = "shadow")]
 pub use shadow::ShadowClient;
+#[cfg(feature = "calendar")]
+mod calendar;
+#[cfg(feature = "calendar")]
+pub use calendar::Calendar;
 mod client;
 mod memory;
 mod report;
+mod schedule;
 mod sliding;
 pub use client::{MemoryClient, QuotaClient};
 pub use report::{Availability, PayerReport, QuotaReport, QuotaReporter};
+pub use schedule::Schedule;
 pub use sliding::Precision;
 pub mod leases;
 pub mod telemetry;
@@ -41,6 +47,9 @@ pub use leases::reservation::{Charge, Dispatch, RenewalError, Reservation};
 pub use telemetry::Telemetry;
 #[cfg(feature = "redis")]
 pub mod redis;
+
+#[cfg(any(feature = "redis", feature = "postgres"))]
+pub mod load;
 
 mod error;
 pub use error::{Error, ReserveError};
@@ -120,6 +129,13 @@ pub enum Policy {
         /// Reset phase relative to the Unix epoch, modulo the period.
         offset_secs: u32,
     },
+    /// Reset at published UTC instants. See [`Schedule`].
+    ScheduledWindow {
+        /// Units per interval.
+        capacity: u64,
+        /// Shared schedule ID within this store.
+        schedule: u32,
+    },
     /// Limit units admitted over the preceding period. Check [`Capabilities::validate`] for precision support.
     SlidingWindow {
         /// Maximum admitted units in any rolling period.
@@ -144,6 +160,7 @@ impl Policy {
             Self::Allowance { capacity }
             | Self::Grant { capacity, .. }
             | Self::TokenBucket { capacity, .. }
+            | Self::ScheduledWindow { capacity, .. }
             | Self::FixedWindow { capacity, .. }
             | Self::SlidingWindow { capacity, .. }
             | Self::Concurrent { capacity } => capacity,
@@ -174,6 +191,10 @@ impl Policy {
             (Self::Allowance { .. }, Self::Allowance { .. })
             | (Self::Concurrent { .. }, Self::Concurrent { .. })
             | (Self::TokenBucket { .. }, Self::TokenBucket { .. }) => true,
+            (
+                Self::ScheduledWindow { schedule: a, .. },
+                Self::ScheduledWindow { schedule: b, .. },
+            ) => a == b,
             (
                 Self::FixedWindow {
                     period_secs,
@@ -213,7 +234,14 @@ impl Policy {
         }
     }
 
-    fn window_left(self, second: u64) -> Option<u64> {
+    fn window_left(
+        self,
+        second: u64,
+        schedules: &std::collections::BTreeMap<u32, Schedule>,
+    ) -> Option<u64> {
+        if let Self::ScheduledWindow { schedule, .. } = self {
+            return schedules.get(&schedule)?.left(second);
+        }
         let Self::FixedWindow {
             period_secs,
             offset_secs,
@@ -227,9 +255,16 @@ impl Policy {
         Some(period - (second % period + period - offset) % period)
     }
 
-    fn rolled_over(self, start: u64, now: u64) -> bool {
-        self.window_left(start)
-            .is_some_and(|left| now - start >= left)
+    fn rolled_over(
+        self,
+        start: u64,
+        now: u64,
+        schedules: &std::collections::BTreeMap<u32, Schedule>,
+    ) -> bool {
+        match self.window_left(start, schedules) {
+            Some(left) => now - start >= left,
+            None => matches!(self, Self::ScheduledWindow { .. }),
+        }
     }
 }
 
@@ -341,6 +376,12 @@ impl GrantSettlement {
 pub trait QuotaAdmin<K>: Send + Sync {
     /// Storage limits for this backend.
     const CAPABILITIES: Capabilities;
+    /// Publish UTC windows independently of payer plans.
+    fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: Schedule,
+    ) -> impl Future<Output = std::result::Result<(), Error>> + Send;
     /// Activate a [grant](Policy::Grant) before its deadline. Duplicate
     /// creation leaves an active grant and its published plan untouched.
     fn create_grant(&self, key: K) -> impl Future<Output = std::result::Result<(), Error>> + Send;
@@ -375,6 +416,14 @@ pub trait QuotaAdmin<K>: Send + Sync {
 
 impl<K: Bucket + Send + Sync> QuotaAdmin<K> for MemoryStore<K> {
     const CAPABILITIES: Capabilities = Capabilities::MEMORY;
+    #[expect(clippy::unused_async_trait_impl, reason = "Publish on first poll")]
+    async fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        self.publish_schedule(id, schedule)
+    }
 
     #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
     async fn create_grant(&self, key: K) -> std::result::Result<(), Error> {
@@ -407,7 +456,7 @@ impl<K: Bucket + Send + Sync> QuotaAdmin<K> for MemoryStore<K> {
 /// Current usage for one payer. A snapshot never reserves capacity.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Usage {
-    /// An allowance is closed or a grant is missing. No balance is available.
+    /// Closed allowance, missing grant or absent schedule coverage.
     Blocked,
     /// Debits that still count against the current policy.
     Balance {

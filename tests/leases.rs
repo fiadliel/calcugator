@@ -311,7 +311,7 @@ fn ambiguous_reserve_then_denial_never_permits_a_new_fallback_id() {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    struct LostReply(AtomicUsize);
+    struct LostReply(AtomicUsize, bool);
 
     impl QuotaStore<Key> for LostReply {
         fn reserve(
@@ -321,6 +321,8 @@ fn ambiguous_reserve_then_denial_never_permits_a_new_fallback_id() {
             assert_eq!(terms, &request(1, 1));
             std::future::ready(Err(if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
                 Error::Unavailable.into()
+            } else if self.1 {
+                Error::Overloaded.into()
             } else {
                 ReserveError::Denied {
                     payer: Global,
@@ -358,17 +360,19 @@ fn ambiguous_reserve_then_denial_never_permits_a_new_fallback_id() {
         }
     }
 
-    let store = Arc::new(LostReply(AtomicUsize::new(0)));
-    let result = block_on(calcugator::Lease::acquire(
-        store.clone(),
-        request(1, 1),
-        |_| panic!("no dispatch"),
-    ));
-    assert!(matches!(
-        result,
-        Err(ReserveError::Failed(Error::Unavailable))
-    ));
-    assert_eq!(store.0.load(Ordering::Relaxed), 2);
+    for overloaded in [false, true] {
+        let store = Arc::new(LostReply(AtomicUsize::new(0), overloaded));
+        let result = block_on(calcugator::Lease::acquire(
+            store.clone(),
+            request(1, 1),
+            |_| panic!("no dispatch"),
+        ));
+        assert!(matches!(
+            result,
+            Err(ReserveError::Failed(Error::Unavailable))
+        ));
+        assert_eq!(store.0.load(Ordering::Relaxed), 2);
+    }
 }
 
 const METERED: fn(&Key) -> Charge = |key| match key {

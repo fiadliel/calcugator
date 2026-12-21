@@ -8,25 +8,11 @@ use crate::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
-
-// Reuse a Redis-issued lower bound, never extrapolate from a worker clock.
-// The lease starts at admission, independently of this timestamp.
-#[derive(Clone, Copy)]
-struct Sample {
-    started: Instant,
-    issued_ms: u64,
-}
-
-impl Sample {
-    fn fresh(self, now: Instant) -> bool {
-        now.duration_since(self.started) < Duration::from_secs(1)
-    }
-}
 
 /// Time reserved for background settlement, included in the lease TTL.
 #[derive(Clone, Copy, Debug)]
@@ -48,8 +34,8 @@ impl Default for SettlementTiming {
 
 /// Redis quota client with fresh reservation IDs and background settlement.
 ///
-/// Share the client across requests to reuse a Redis timestamp for up to
-/// one second. Each reservation still has its own nonce.
+/// Clients sharing a store reuse its Redis timestamp for up to one second.
+/// Each reservation still has its own nonce.
 ///
 /// Run inside Tokio. Run [`RedisStore::run_sweeper`] independently of requests.
 /// If delivery fails or the runtime stops, expiry charges maximum usage
@@ -61,7 +47,6 @@ pub struct RedisClient<K> {
     closing: AtomicBool,
     deliveries: Option<Arc<super::delivery::Tracker>>,
     pending: Arc<tokio::sync::RwLock<()>>,
-    sample: Mutex<Option<Sample>>,
     charge: fn(&K) -> Charge,
 }
 
@@ -106,7 +91,6 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
             closing: AtomicBool::new(false),
             pending: Arc::default(),
             charge,
-            sample: Mutex::new(None),
         })
     }
 
@@ -128,27 +112,7 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
     }
 
     async fn issue(&self) -> Result<ReservationId, Error> {
-        let nonce = rand::random();
-        let cached = *self.sample.lock().map_err(|_| Error::Backend)?;
-        if let Some(sample) = cached
-            && sample.fresh(Instant::now())
-        {
-            return Ok(ReservationId {
-                issued_ms: sample.issued_ms,
-                nonce,
-            });
-        }
-        // Allow parallel refreshes. Never hold a lock across the clock RPC.
-        let started = Instant::now();
-        let id = self.store.issue(nonce).await?;
-        let mut slot = self.sample.lock().map_err(|_| Error::Backend)?;
-        if slot.is_none_or(|old| old.started < started) {
-            *slot = Some(Sample {
-                started,
-                issued_ms: id.issued_ms,
-            });
-        }
-        Ok(id)
+        self.store.issue_cached(rand::random()).await
     }
 
     /// Inspect [usage](crate::Usage) on the primary. Queued settlements may still be pending.
@@ -157,6 +121,26 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
     /// Returns the same errors as [`RedisStore::usage`].
     pub async fn usage(&self, key: &K) -> Result<crate::Usage, Error> {
         self.store.usage(key).await
+    }
+
+    /// Read the authoritative UTC schedule, including its period ID and provenance.
+    ///
+    /// # Errors
+    /// Returns an error if the store cannot be read.
+    pub async fn schedule(&self, id: u32) -> std::result::Result<Option<crate::Schedule>, Error> {
+        self.store.schedule(id).await
+    }
+
+    /// Publish a UTC window. The first proposal for an active period wins.
+    ///
+    /// # Errors
+    /// Rejects invalid windows, stale periods, premature rollover and store failures.
+    pub async fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        self.store.publish_schedule(id, schedule).await
     }
 
     /// Publish a tenant plan on the shared store.
@@ -291,9 +275,8 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
             ttl: self.ttl,
             amounts,
         };
-        let issued_ms = request.id.issued_ms;
         let deliveries = self.deliveries.clone();
-        let result = Lease::acquire(self.store.clone(), request, move |report| {
+        Lease::acquire(self.store.clone(), request, move |report| {
             let queued = Instant::now();
             let delivery = deliveries.map(|tracker| tracker.enqueue(queued));
             runtime.spawn(async move {
@@ -309,21 +292,19 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
                 }
             });
         })
-        .await;
-        // A server clock jump can invalidate the lower bound. Never issue
-        // another ID for this request, even if the first reply was lost.
-        if matches!(result, Err(ReserveError::Failed(Error::OutsideWindow)))
-            && let Ok(mut slot) = self.sample.lock()
-            && slot.is_some_and(|sample| sample.issued_ms == issued_ms)
-        {
-            *slot = None;
-        }
-        result
+        .await
     }
 }
 
 impl<K: RedisKey + Send + Sync + 'static> QuotaAdmin<K> for RedisClient<K> {
     const CAPABILITIES: Capabilities = Capabilities::REDIS;
+    async fn publish_schedule(
+        &self,
+        id: u32,
+        schedule: crate::Schedule,
+    ) -> std::result::Result<(), Error> {
+        self.publish_schedule(id, schedule).await
+    }
 
     async fn publish(&self, key: K, plan: BucketConfig) -> Result<(), Error> {
         self.publish(key, plan).await
@@ -388,6 +369,7 @@ impl<K: RedisKey + Send + Sync> crate::QuotaReporter<K> for RedisClient<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redis::Sample;
     use std::cell::Cell;
 
     #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -434,7 +416,7 @@ mod tests {
         let next = client.issue().await.unwrap();
         assert_eq!(first.issued_ms, next.issued_ms);
         assert_ne!(first.nonce, next.nonce);
-        *client.sample.lock().unwrap() = Some(Sample {
+        *store.sample.lock().unwrap() = Some(Sample {
             started: Instant::now(),
             issued_ms: 0,
         });
@@ -442,7 +424,7 @@ mod tests {
             panic!("accepted stale time")
         };
         assert!(matches!(stale, ReserveError::Failed(Error::OutsideWindow)));
-        assert!(client.sample.lock().unwrap().is_none());
+        assert!(store.sample.lock().unwrap().is_none());
         assert_eq!(store.usage(&Key(0)).await.unwrap().available(), 5000);
         let hold = client.reserve_one(Key(0), 5000).await.unwrap();
         let Err(denial) = client.reserve_one(Key(0), 5000).await else {

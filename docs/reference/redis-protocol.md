@@ -20,9 +20,21 @@ assumes trusted inputs and doesn't enforce every limit. Give untrusted
 callers an application API that checks their identity and limits.
 Follow the [Redis deployment requirements](quota.md#redis-requirements).
 
+## Sliding bucket storage
+
+Use one script revision across all clients and sweepers. Treat raw Redis
+values as opaque data. Storage compatibility across revisions is unsupported.
+
+Only sliding balances in the `buckets` hash may be binary. Sparse balances
+use JSON triples of absolute expiry, total debit and held units. When at
+least one sixth of the configured slices are occupied, the script writes a MessagePack
+map with adjacent total and held units in a circular array. A write with
+occupancy at or below one twelfth converts it back to JSON. Empty buckets
+are deleted. See the [occupancy measurements](../../bench/crossover.md).
+
 ## Script invocation
 
-Use Redis `EVAL` with the script source, key count `7`, seven keys, then
+Use Redis `EVAL` with the script source, key count `8`, eight keys, then
 seven arguments. You can also use `EVALSHA` with the same keys and arguments.
 For namespace `demo`, the keys in order are
 
@@ -34,23 +46,26 @@ calcugator:{demo}:v1:clock
 calcugator:{demo}:v1:cleanup
 calcugator:{demo}:v1:configs
 calcugator:{demo}:v1:refs
+calcugator:{demo}:v1:schedules
 ```
 
 Send strings in all seven argument positions. A dash in the table means
 an empty string. Argument 7 is always `60000`, the replay window in
-milliseconds. Except for `usage`, `report` and `backlog`, the reply is an array of a string code and two integers
+milliseconds. Except for `read_schedule`, `usage`, `report` and `backlog`, the reply is an array of a string code and two integers
 `[code, value, index]`. Both integers default to zero.
 
 | 1. Operation | 2 | 3 | 4 | 5 | 6 | Success code and value |
 | --- | --- | --- | --- | --- | --- | --- |
 | `time` | – | – | – | – | – | `time`, store Unix milliseconds |
-| `reserve` | ID | issued ms | TTL ms | rows | – | `open`, remaining milliseconds |
+| `reserve` | ID | issued ms | TTL ms | rows | – or `sample` | `open`, remaining milliseconds |
 | `renew` | ID | issued ms | original TTL ms | original rows | target lifetime ms | `open`, remaining milliseconds |
 | `settle_actual` | ID | issued ms | TTL ms | original rows | actual usage | `settled` |
 | `settle` | ID | issued ms | TTL ms | original rows | usage | `settled` |
 | `available` | – | – | – | default row | – | `available`, free units |
 | `report` | – | – | – | default rows | – | [Multi-payer report](#multi-payer-report) |
 | `usage` | – | – | – | default row | – | [Live usage](#live-usage) |
+| `schedule` | schedule ID | – | – | calendar row | – | `published` |
+| `read_schedule` | schedule ID | – | – | – | – | `schedule`, calendar JSON or empty string, zero |
 | `publish` | – | – | – | plan row | default row | `published` |
 | `create_grant` | – | – | – | default row | – | `active` |
 | `close_allowance` | – | – | – | default row | – | `closed` |
@@ -71,6 +86,22 @@ return `incompatible` for invalid transitions, `revision` for conflicting
 plans or `closed` for a blocked grant or allowance. See
 [plan changes](quota.md#tenant-plan-changes) and [grant rules](quota.md#session-grants).
 
+## Calendar publication
+
+Upgrade all callers including sweepers before using scheduled buckets.
+Send the schedule ID in canonical unsigned decimal. The payload is one JSON
+array `[period_id, period, timezone, tzdb_version, starts_at, ends_at, tolerance_secs]`.
+The first and last values are unsigned 32-bit integers. The three labels are
+nonempty strings. Both times are UTC Unix seconds. See [calendar quotas](quota.md#calendar-quotas)
+for rollover and validation. Read back the stored row to see which proposal won.
+The script returns `revision` for an older ID and `incompatible` for invalid
+geometry or early rollover. `schedule_unavailable` means a repeat of an expired
+period or a reservation outside coverage. For a reservation, the second
+reply field contains the store Unix second and the third is the one-based
+index of the first uncovered payer. On-demand publishers use that instant
+to resolve the period before resubmitting the same request. Reads show
+uncovered payers as blocked.
+
 ## Cleanup backlog
 
 Send `backlog` with empty arguments 2 through 6. The reply is
@@ -84,6 +115,19 @@ The script uses `ZCOUNT` and a bounded `ZRANGEBYSCORE` on each nonempty
 due set. Only the namespace clock advances. The optional `observe`
 argument leaves the reply unchanged. This operation is separate from
 `sweep` so dashboards can check a stalled driver without processing work.
+
+## Optional clock samples
+
+Send `sample` in argument 6 of `reserve` to receive the Redis admission
+time in milliseconds in the third field of a new `open` or `reserved` reply.
+An open replay returns zero there. Denials retain their payer index.
+This flag affects only the reply. The original ID remains authoritative.
+
+A caller can reuse this timestamp for the next ID with a new nonce.
+Rust limits reuse to less than one second from the start of the call.
+Read `time` on a cold start or when the sample ages out. Never replace
+the ID of an ambiguous request. Without `sample`, the examples below
+apply unchanged.
 
 ## Optional telemetry replies
 
@@ -153,6 +197,7 @@ Only `token` uses a nonzero refill rate, measured in units per second.
 | --- | --- | --- |
 | `allowance`, `concurrent`, `token` | 0 | 0 |
 | `grant` | Exclusive creation deadline in Unix ms, at most 99999999999999 | 0 |
+| `scheduled` | Shared unsigned 32-bit schedule ID | 0 |
 | `window` | Positive period in seconds | Offset in seconds |
 | `sliding` | Positive period in seconds | 1 to 256 slices of equal whole milliseconds |
 
@@ -164,7 +209,7 @@ and inspection calls set the debit to zero.
 
 ## Reservation ownership and replay
 
-1. Read `time`. Generate a unique unsigned 128-bit nonce. Join the issue
+1. Read `time` or use a [recent sample](#optional-clock-samples). Generate a unique unsigned 128-bit nonce. Join the issue
    time padded to 20 decimal digits and nonce padded to 39 decimal digits
    with a colon. Send issue time and TTL separately as unpadded decimal
    strings. TTL ranges from 1 to 4294967295 ms.

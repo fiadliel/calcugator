@@ -101,6 +101,88 @@ async fn balances(store: &RedisStore, spent: u64, held: u64) {
 
 #[tokio::test]
 #[ignore = "starts disposable redis-server"]
+async fn cached_issuance_shares_outages_and_recovers() {
+    let server = Server::new();
+    server.advance_to(START);
+    server.store().issue(0).await.unwrap();
+    // Interrupt a pending read so all callers overlap. A missing Unix
+    // socket can fail synchronously before the second caller is polled.
+    let (store, cut) = server.cut("time", Cut::Before);
+    let (telemetry, events) = Telemetry::channel(64.try_into().unwrap());
+    let store = store.with_telemetry(telemetry);
+    let wave = || futures::future::join_all((0..32).map(|nonce| store.issue_cached(nonce)));
+    assert!(
+        wave()
+            .await
+            .iter()
+            .all(|result| *result == Err(Error::Unavailable))
+    );
+    cut.join().unwrap();
+    for (nonce, id) in (0..).zip(wave().await) {
+        let id = id.unwrap();
+        assert_eq!((id.issued_ms, id.nonce), (START, nonce));
+    }
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| e.name == "attempt" && e.operation == "time")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn cached_issuance_shares_reads_and_refreshes_only_on_new_admission() {
+    let server = Server::new();
+    server.advance_to(START);
+    let (telemetry, events) = Telemetry::channel(64.try_into().unwrap());
+    let store = server.store().with_telemetry(telemetry);
+    let ids = futures::future::join_all((0..32).map(|nonce| store.issue_cached(nonce))).await;
+    for (nonce, id) in (0..).zip(ids) {
+        let id = id.unwrap();
+        assert_eq!((id.issued_ms, id.nonce), (START, nonce));
+    }
+    let req = Request {
+        id: store.issue_cached(32).await.unwrap(),
+        ttl: Duration::from_secs(5),
+        amounts: amounts(5),
+        configs: BTreeMap::new(),
+    };
+    server.advance_to(START + 100);
+    assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+    assert_eq!(store.issue_cached(33).await.unwrap().issued_ms, START + 100);
+    server.advance_to(START + 200);
+    assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+    assert_eq!(store.issue_cached(34).await.unwrap().issued_ms, START + 100);
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| e.name == "attempt" && e.operation == "time")
+            .count(),
+        1
+    );
+    balances(&store, 0, 1).await;
+    assert_eq!(store.settle(&req, &amounts(2)).await, Ok(Outcome::Settled));
+    balances(&store, 2, 0).await;
+    server.advance_to(START + 61_000);
+    let stale = Request {
+        id: store.issue_cached(35).await.unwrap(),
+        ..req
+    };
+    assert_eq!(
+        store.reserve(&stale).await,
+        Err(ReserveError::Failed(Error::OutsideWindow))
+    );
+    assert_eq!(
+        store.issue_cached(36).await.unwrap().issued_ms,
+        START + 61_000
+    );
+    balances(&store, 2, 0).await;
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
 async fn reserve_disconnects_on_both_sides_of_commit() {
     for point in [Cut::Before, Cut::After] {
         let server = Server::new();
@@ -180,6 +262,7 @@ async fn client_retries_ambiguous_reservations_and_settlements() {
             1 + usize::from(op == "settle"),
             "{events:?}"
         );
+        assert_eq!(attempts("time"), 1, "{events:?}");
         assert_eq!(count("backend_failure"), 1, "{events:?}");
         assert_eq!(count("settlement_unconfirmed"), 0);
         // The lost success reply also loses its telemetry, even after replay.

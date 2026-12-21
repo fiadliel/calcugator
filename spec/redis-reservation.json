@@ -1,5 +1,5 @@
 {
-  "keys": ["buckets", "records", "deadlines", "clock", "cleanup", "configs", "refs"],
+  "keys": ["buckets", "records", "deadlines", "clock", "cleanup", "configs", "refs", "schedules"],
   "reserve": ["reserve", "{issued20}:000000000000000000000000000000000000042", "{issued}", "30000", "[[\"payer:0\",4,0,2,\"allowance\",0,0,\"\",\"\"],[\"payer:7\",1,0,1,\"concurrent\",0,0,\"\",\"\"]]", "", "60000"],
   "reply": ["open", 30000, 0],
   "report": "[1,1]"

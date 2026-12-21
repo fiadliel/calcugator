@@ -14,6 +14,9 @@ pub(super) struct Buckets<K>(Mutex<Ledger<K>>);
 struct Ledger<K> {
     now: Duration,
     windows: sliding::Windows<K>,
+    schedules: BTreeMap<u32, crate::Schedule>,
+    #[cfg(feature = "calendar")]
+    calendars: BTreeMap<u32, crate::Calendar>,
     configs: BTreeMap<K, BucketConfig>,
     grants: BTreeSet<K>,
     // Disjoint from ordinary closed keys, which are eligible for automatic cleanup.
@@ -42,12 +45,12 @@ impl Balance {
     }
 
     // When this entry can be forgotten without changing any future read.
-    fn cleanup_at(self, policy: Policy) -> Option<u64> {
+    fn cleanup_at(self, policy: Policy, schedules: &BTreeMap<u32, crate::Schedule>) -> Option<u64> {
         let delay = match policy {
             Policy::TokenBucket { refill_per_sec, .. } if self.held == 0 && refill_per_sec > 0 => {
                 self.spent.div_ceil(refill_per_sec)
             }
-            _ => policy.window_left(self.tick)?,
+            _ => policy.window_left(self.tick, schedules)?,
         };
         self.tick.checked_add(delay)
     }
@@ -106,12 +109,41 @@ impl<K: Bucket> Ledger<K> {
             .map_or(fallback, |config| config.policy)
     }
 
+    fn ensure_coverage(&mut self, policy: Policy) -> Result<(), Error> {
+        if !self.uncovered(policy) {
+            return Ok(());
+        }
+        #[cfg(feature = "calendar")]
+        if let Policy::ScheduledWindow { schedule, .. } = policy
+            && let Some(calendar) = self.calendars.get(&schedule)
+        {
+            let old = self.schedules.get(&schedule);
+            let now = self.now.as_secs();
+            let mut proposal = calendar.proposal(now, old)?;
+            if proposal.activate(old, now)? {
+                self.schedules.insert(schedule, proposal);
+            }
+            return Ok(());
+        }
+        Err(Error::ScheduleUnavailable)
+    }
+
+    fn uncovered(&self, policy: Policy) -> bool {
+        matches!(policy, Policy::ScheduledWindow { .. })
+            && policy
+                .window_left(self.now.as_secs(), &self.schedules)
+                .is_none()
+    }
+
     fn usage(&mut self, key: &K) -> Usage {
         let default = key.policy();
         if self.blocked(key, default) {
             return Usage::Blocked;
         }
         let policy = self.policy(key, default);
+        if self.uncovered(policy) {
+            return Usage::Blocked;
+        }
         let capacity = policy.capacity();
         let (spent, held) = if let Policy::SlidingWindow { .. } = policy {
             let used = self.windows.used(key, self.now);
@@ -148,7 +180,7 @@ impl<K: Bucket> Ledger<K> {
         if amount <= balance.free(policy) {
             return None;
         }
-        if let Some(seconds) = policy.window_left(self.now.as_secs()) {
+        if let Some(seconds) = policy.window_left(self.now.as_secs(), &self.schedules) {
             return Some(Recovery::RetryAfter { seconds });
         }
         if let Policy::TokenBucket { refill_per_sec, .. } = policy
@@ -181,7 +213,7 @@ impl<K: Bucket> Ledger<K> {
         let Some(mut b) = self.balances.get(key).copied() else {
             return full;
         };
-        if policy.rolled_over(b.tick, self.now.as_secs()) {
+        if policy.rolled_over(b.tick, self.now.as_secs(), &self.schedules) {
             return full;
         }
         if let Policy::TokenBucket { refill_per_sec, .. } = policy {
@@ -201,10 +233,10 @@ impl<K: Bucket> Ledger<K> {
         } else {
             self.balances.insert(key.clone(), b)
         };
-        if let Some(at) = old.and_then(|previous| previous.cleanup_at(policy)) {
+        if let Some(at) = old.and_then(|previous| previous.cleanup_at(policy, &self.schedules)) {
             self.cleanup.remove(&(at, key.clone()));
         }
-        if !idle && let Some(at) = b.cleanup_at(policy) {
+        if !idle && let Some(at) = b.cleanup_at(policy, &self.schedules) {
             self.cleanup.insert((at, key.clone()));
         }
     }
@@ -219,7 +251,14 @@ impl<K: Bucket> Ledger<K> {
             {
                 break;
             }
-            if let Some((_, key)) = self.cleanup.pop_first() {
+            // An old scheduled deadline may still be queued after the shared
+            // calendar advanced and a newer balance replaced this payer's.
+            if let Some((at, key)) = self.cleanup.pop_first()
+                && self
+                    .balances
+                    .get(&key)
+                    .is_some_and(|balance| balance.tick < at)
+            {
                 self.balances.remove(&key);
             }
         }
@@ -237,6 +276,9 @@ impl<K: Bucket> Buckets<K> {
         Arc::new(Self(Mutex::new(Ledger {
             now,
             windows: sliding::Windows::new(),
+            schedules: BTreeMap::new(),
+            #[cfg(feature = "calendar")]
+            calendars: BTreeMap::new(),
             configs: BTreeMap::new(),
             grants: BTreeSet::new(),
             finalizing: BTreeSet::new(),
@@ -390,6 +432,42 @@ impl<K: Bucket> Buckets<K> {
         Ok(true)
     }
 
+    #[cfg(feature = "calendar")]
+    pub(super) fn register_calendar(
+        &self,
+        id: u32,
+        calendar: crate::Calendar,
+    ) -> Result<(), Error> {
+        self.0
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .calendars
+            .insert(id, calendar);
+        Ok(())
+    }
+
+    pub(super) fn schedule(&self, id: u32) -> std::result::Result<Option<crate::Schedule>, Error> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .schedules
+            .get(&id)
+            .cloned())
+    }
+
+    pub(super) fn publish_schedule(
+        &self,
+        id: u32,
+        mut schedule: crate::Schedule,
+    ) -> Result<(), Error> {
+        let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
+        if schedule.activate(ledger.schedules.get(&id), ledger.now.as_secs())? {
+            ledger.schedules.insert(id, schedule);
+        }
+        Ok(())
+    }
+
     pub(super) fn publish(&self, key: K, config: BucketConfig) -> std::result::Result<(), Error> {
         let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
         let default = key.policy();
@@ -417,7 +495,7 @@ impl<K: Bucket> Buckets<K> {
         if let Some(at) = ledger
             .balances
             .remove(&key)
-            .and_then(|b| b.cleanup_at(previous))
+            .and_then(|b| b.cleanup_at(previous, &ledger.schedules))
         {
             ledger.cleanup.remove(&(at, key.clone()));
         }
@@ -468,6 +546,9 @@ impl<K: Bucket> Buckets<K> {
         }
         if let Some(key) = stale {
             return Err(ReserveError::denied(key, Recovery::RefreshPlan));
+        }
+        for (_, _, policy) in &amounts {
+            ledger.ensure_coverage(*policy)?;
         }
         // Zero amounts still participate in closure and revision checks.
         amounts.retain(|(_, amount, _)| *amount != 0);
@@ -587,7 +668,7 @@ impl<K: Bucket> MemoryHold<K> {
                 }
                 continue;
             }
-            if policy.rolled_over(self.admitted.as_secs(), now) {
+            if policy.rolled_over(self.admitted.as_secs(), now, &ledger.schedules) {
                 continue;
             }
             let charge = if matches!(policy, Policy::Concurrent { .. }) {
@@ -661,7 +742,7 @@ impl<K: Bucket> Buckets<K> {
                 _ => None,
             };
             let reset_at_ms = policy
-                .window_left(second)
+                .window_left(second, &ledger.schedules)
                 .map(|left| {
                     second
                         .checked_add(left)

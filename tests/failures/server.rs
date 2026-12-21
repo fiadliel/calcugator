@@ -190,9 +190,9 @@ fn interrupt(caller: &mut UnixStream, backend: &Path, op: &str, point: Cut) {
         let Value::Array(parts) = parser.parse_value(&mut *caller).unwrap() else {
             panic!("expected Redis command")
         };
-        // EVALSHA, digest, key count, seven keys, operation.
+        // EVALSHA, digest, key count, eight keys, operation.
         let target = matches!(&parts[0], Value::BulkString(cmd) if cmd.eq_ignore_ascii_case(b"EVALSHA"))
-            && matches!(parts.get(10), Some(Value::BulkString(arg)) if arg == op.as_bytes());
+            && matches!(parts.get(11), Some(Value::BulkString(arg)) if arg == op.as_bytes());
         if target && point == Cut::Before {
             return;
         }
