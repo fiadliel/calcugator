@@ -869,3 +869,40 @@ async fn invalid_client_requests_never_contact_redis() {
 
 #[path = "redis/differential.rs"]
 mod differential;
+
+#[cfg(feature = "shadow")]
+#[tokio::test]
+#[ignore = "requires CALCUGATOR_TEST_REDIS_URL"]
+async fn shadow_denial_leaves_redis_settlement_and_shutdown_intact() {
+    use calcugator::{
+        Charge, MemoryClient, QuotaClient, ShadowClient, Telemetry, redis::RedisClient,
+    };
+    use std::sync::Arc;
+
+    let [store, peer] = stores();
+    let live = Arc::new(
+        RedisClient::new(Arc::new(store), Duration::from_secs(5), |_: &Key| {
+            Charge::Meter(0)
+        })
+        .unwrap(),
+    );
+    let size = NonZeroUsize::new(8).unwrap();
+    let (tx, events) = Telemetry::channel(size);
+    let client = ShadowClient::new(
+        live.clone(),
+        MemoryClient::new(|_| Charge::Meter(0)),
+        |_, _| (Key(7), None),
+        size,
+        tx,
+    )
+    .unwrap();
+    let hold = client.reserve_one(Key(0), 4).await.unwrap();
+    hold.dispatch([4]).unwrap().finish([1]).unwrap();
+    drop(hold);
+    live.shutdown().await;
+    assert_eq!(peer.usage(&Key(0)).await.unwrap().available(), 3);
+    let event = events.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(event.name, "shadow_denied");
+    assert_eq!(event.policy, Some("concurrent"));
+    assert_eq!(event.reason, Some("reduce_request"));
+}

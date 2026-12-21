@@ -318,6 +318,67 @@ fn contention() {
     }
 }
 
+#[cfg(feature = "shadow")]
+async fn shadow_cost(
+    label: &str,
+    live: std::sync::Arc<impl calcugator::QuotaClient<Payer>>,
+    count: usize,
+) {
+    use calcugator::{QuotaClient, ShadowClient};
+
+    async fn run(client: &impl QuotaClient<Payer>, count: usize) -> u128 {
+        let start = Instant::now();
+        for _ in 0..count {
+            let hold = client.reserve(charges(4), [100]).await.unwrap();
+            dispatch(&hold);
+        }
+        start.elapsed().as_nanos() / count as u128
+    }
+
+    let mut samples = [[0; 9]; 2];
+    for round in 0..10 {
+        for index in [round % 2, 1 - round % 2] {
+            let time = if index == 0 {
+                run(&*live, count).await
+            } else {
+                // Even a completely stalled worker can buffer this round.
+                let (events, receiver) = Telemetry::channel(count.try_into().unwrap());
+                let shadow = ShadowClient::new(
+                    live.clone(),
+                    client(),
+                    |key, _| (key.clone(), None),
+                    (2 * count).try_into().unwrap(),
+                    events,
+                )
+                .unwrap();
+                let elapsed = run(&shadow, count).await;
+                drop(shadow);
+                // Drain outside the timed interval. Reject partial coverage.
+                let mut seen = 0;
+                for event in receiver {
+                    assert_eq!(event.name, "shadow_allowed");
+                    seen += 1;
+                }
+                assert_eq!(seen, count);
+                elapsed
+            };
+            if round > 0 {
+                samples[index][round - 1] = time;
+            }
+        }
+    }
+    for (mode, mut times) in ["direct", "shadow"].into_iter().zip(samples) {
+        print_samples(&format!("{label} {mode}, 4 payers"), &mut times);
+    }
+}
+
+#[cfg(feature = "shadow")]
+#[tokio::test]
+#[ignore = "release timing probe"]
+async fn memory_shadow_cost() {
+    shadow_cost("Memory", std::sync::Arc::new(client()), 2_000).await;
+}
+
 #[cfg(feature = "redis")]
 mod remote {
     use super::*;
@@ -328,6 +389,17 @@ mod remote {
         fn redis_key(&self) -> String {
             self.0.to_string()
         }
+    }
+
+    #[cfg(feature = "shadow")]
+    #[tokio::test]
+    #[ignore = "release timing probe with disposable CALCUGATOR_TEST_REDIS_URL"]
+    async fn redis_shadow_cost() {
+        let live = Arc::new(
+            RedisClient::new(store(), Duration::from_secs(10), |_| Charge::Meter(0)).unwrap(),
+        );
+        shadow_cost("Redis", live.clone(), 200).await;
+        live.shutdown().await;
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
+shadow = ["dep:tokio"]
 redis = ["dep:rand", "dep:redis", "dep:serde_json", "dep:tokio"]
 tracing = ["dep:tracing"]
 

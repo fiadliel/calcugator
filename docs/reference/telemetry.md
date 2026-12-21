@@ -60,6 +60,22 @@ Enable the optional `tracing` feature and call `event.trace()` on the
 consumer thread to forward structured fields to your subscriber. Enabling
 `redis` alone no longer installs automatic settlement logging.
 
+## Shadow events
+
+The Rust [shadow client](../how-to/shadow.md) emits these events on its
+own telemetry channel. Each event counts one observation.
+
+| Name | Meaning |
+| --- | --- |
+| `shadow_allowed` | The candidate admitted a live reservation. |
+| `shadow_denied` | The candidate denied it. Check the decisive payer's `policy` and recovery `reason`. |
+| `shadow_failed` | The mapper panicked (`mapper_panic`) or merged payers (`duplicate_payer`), or candidate admission or renewal failed (`candidate_error`). |
+| `shadow_skipped` | The queue lacked room (`queue_full`), the worker stopped (`worker_closed`) or another wrapper already sampled the reservation (`already_sampled`). |
+
+Use `operation` to separate `reserve`, `renew` and `settle`. Recreate the
+wrapper if the worker stops. Divide denials by the sum of candidate admissions and denials. Track failures, skips and
+`Telemetry::dropped()` alongside that rate to expose gaps in coverage.
+
 ## Enable Python telemetry
 
 In the [Python example](../../examples/python/README.md), import

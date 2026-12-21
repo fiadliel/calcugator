@@ -6,6 +6,7 @@ to charge a single payer and refund unused credits.
 ## How-to guides
 
 - [Reserve several budgets together](how-to/reserve.md)
+- [Try a stricter quota on live traffic](how-to/shadow.md)
 - [Reserve credits from Python](../examples/python/README.md)
 - [Run the agent session example](how-to/agent-session.md)
 - [Settle a session grant with an external ledger](how-to/ledger.md)

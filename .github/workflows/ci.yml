@@ -20,8 +20,9 @@ jobs:
       - run: cargo +1.100.0 clippy --locked --all-targets --all-features -- -D warnings
       - run: >-
           cargo +1.100.0 test --locked --all-features --lib --test leases --test redis
-          --test conformance --test grants --test agent_sessions --test policies --test revisions --test sliding
+          --test shadow --test conformance --test grants --test agent_sessions --test policies --test revisions --test sliding
           -- --include-ignored
+      - run: cargo +1.100.0 test --locked --all-features --doc
       - uses: actions/setup-python@v6
         with:
           python-version: "3.15"

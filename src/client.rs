@@ -214,6 +214,13 @@ pub struct MemoryClient<K: Bucket> {
     ttl: Duration,
 }
 
+#[cfg(feature = "shadow")]
+impl<K: Bucket> MemoryClient<K> {
+    pub(crate) fn has_realtime_clock(&self) -> bool {
+        self.local.lock().is_ok_and(|local| local.start.is_some())
+    }
+}
+
 impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
     /// Start with full buckets. Map each payer to a meter or a fixed fee.
     #[must_use]

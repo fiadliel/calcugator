@@ -165,6 +165,27 @@ impl Telemetry {
     }
 
     pub(crate) fn admission<K: crate::Bucket, T>(&self, result: &Result<T, ReserveError<K>>) {
+        self.denial(result, "denied");
+    }
+
+    #[cfg(feature = "shadow")]
+    pub(crate) fn shadow(
+        &self,
+        name: &'static str,
+        operation: &'static str,
+        reason: Option<&'static str>,
+    ) {
+        self.send(Event {
+            reason,
+            ..Event::new(name, operation, 1)
+        });
+    }
+
+    pub(crate) fn denial<K: crate::Bucket, T>(
+        &self,
+        result: &Result<T, ReserveError<K>>,
+        name: &'static str,
+    ) {
         if !self.enabled() {
             return;
         }
@@ -189,7 +210,7 @@ impl Telemetry {
             self.send(Event {
                 reason: Some(reason),
                 policy: Some(policy),
-                ..Event::new("denied", "reserve", 1)
+                ..Event::new(name, "reserve", 1)
             });
         }
     }

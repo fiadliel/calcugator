@@ -18,10 +18,42 @@ CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:57139/ \
   --test quota_bench -- --ignored --nocapture --test-threads=1
 ```
 
-Expect eleven passing tests. Each row reports the median of nine round
+Expect thirteen passing tests. Each row reports the median of nine round
 averages after one warmup round. Parentheses show the minimum and maximum
 round averages. These are elapsed times per completed operation, including
 when several workers run concurrently.
+
+## Shadow overhead
+
+Run the command above with `shadow_cost` before `--ignored` to compare a
+direct client with the [shadow wrapper](../docs/how-to/shadow.md). Each
+round alternates the order of the two modes and reuses the live client.
+Both reserve 100 units for each of four payers, dispatch one unit, report
+zero usage and drop the hold. A round runs 2,000 calls in memory or 200
+on a shared Redis connection. The candidate uses the same keys and policy.
+
+The timer covers the caller through drop, including queue submission.
+Worker startup and drain run outside the timer. The queue can hold the
+entire round. The probe requires one candidate admission per call and
+fails on skips, denials, missing observations or worker errors. This
+measures caller overhead during a burst. It doesn't establish sustained
+worker throughput.
+
+On arm64 macOS with Rust 1.100.1 and Redis 8.12.2 over loopback, all
+66,000 candidate calls across three runs produced an admission event,
+including warmup. Each cell gives the median of the three process medians
+and their range in ns per call.
+
+| Live client | Direct | With shadow |
+| --- | ---: | ---: |
+| Memory | 327 (322–374) | 801 (776–816) |
+| Redis | 74,290 (73,725–75,228) | 77,727 (77,372–79,038) |
+
+The wrapper added about 0.47 µs in memory and 3.44 µs on Redis when
+comparing the medians. Recheck with your own keys and plans. The wrapper
+copies payer debits after live admission and queue allocation. It copies
+nonempty plans before admission when the queue appears to have room, so
+a live denial can still incur that cost.
 
 ## High-level renewal costs
 

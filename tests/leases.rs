@@ -972,3 +972,45 @@ async fn partial_heartbeat_stops_at_expired_attachment() {
     assert_eq!(first.local_remaining(id), Some(Duration::from_secs(10)));
     assert_eq!(last.local_remaining(id), Some(Duration::from_secs(2)));
 }
+
+#[cfg(feature = "shadow")]
+#[tokio::test]
+async fn shadow_renews_original_before_an_expired_attachment_fails() {
+    use calcugator::{MemoryClient, QuotaClient, ShadowClient, Telemetry};
+    let (local, attempts) = Telemetry::channel(16.try_into().unwrap());
+    let client = ShadowClient::new(
+        Arc::new(MemoryClient::manual(METERED)),
+        MemoryClient::new(METERED).with_telemetry(local),
+        |key, _| (*key, None),
+        8.try_into().unwrap(),
+        Telemetry::default(),
+    )
+    .unwrap();
+    let mut hold = client.reserve(request(1, 1).amounts, [2, 1]).await.unwrap();
+    let expired = Arc::new(MemoryStore::default());
+    hold.attach(
+        Lease::acquire(expired.clone(), request(1, 1), |report| {
+            assert_eq!(report.send_now(), Ok(Outcome::Expired));
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    expired.advance(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        hold.renew(Duration::from_secs(120))
+            .await
+            .unwrap_err()
+            .confirmed,
+        1
+    );
+    drop(hold);
+    drop(client);
+    assert_eq!(
+        attempts
+            .into_iter()
+            .filter(|e| e.operation == "renew")
+            .count(),
+        1
+    );
+}

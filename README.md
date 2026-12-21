@@ -59,6 +59,7 @@ call draws from the same balance.
 
 - [Reserve several budgets together](docs/how-to/reserve.md).
 - [Run the agent session example](docs/how-to/agent-session.md) with memory or Redis.
+- [Try a stricter quota on live traffic](docs/how-to/shadow.md).
 - [Measure denials, latency and refunds](docs/reference/telemetry.md).
 - [Report live quota usage](docs/reference/quota.md#live-quota-usage).
 - [Read the portable store contract](docs/reference/contract.md) or

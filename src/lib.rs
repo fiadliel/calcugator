@@ -20,7 +20,12 @@
 #![cfg_attr(doctest, doc = include_str!("../docs/how-to/reserve.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/reference/quota.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/reference/telemetry.md"))]
+#![cfg_attr(all(doctest, feature = "shadow"), doc = include_str!("../docs/how-to/shadow.md"))]
 
+#[cfg(feature = "shadow")]
+mod shadow;
+#[cfg(feature = "shadow")]
+pub use shadow::ShadowClient;
 mod client;
 mod report;
 mod sliding;

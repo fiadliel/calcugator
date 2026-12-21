@@ -56,6 +56,8 @@ impl std::error::Error for RenewalError {
 /// cancellation. Each store settles independently.
 #[must_use]
 pub struct Reservation<K, const N: usize> {
+    #[cfg(feature = "shadow")]
+    pub(crate) shadow: Option<Box<crate::shadow::Sample<N>>>,
     limits: [u64; N],
     state: Mutex<DispatchState<N>>,
     margin: Duration,
@@ -111,6 +113,8 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
         charges: Result<Vec<Charge>, Error>,
     ) -> Result<Self, Error> {
         let mut reservation = Self {
+            #[cfg(feature = "shadow")]
+            shadow: None,
             limits,
             state: Mutex::new(DispatchState {
                 used: [0; N],
@@ -198,6 +202,14 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
                 .renew(lifetime)
                 .await
                 .map_err(|error| RenewalError { confirmed, error })?;
+            // Only the original lease participates in shadow accounting.
+            // A later attachment can fail or be cancelled independently.
+            #[cfg(feature = "shadow")]
+            if confirmed == 0
+                && let Some(sample) = &self.shadow
+            {
+                sample.renew(lifetime);
+            }
         }
         let remaining = self.remaining();
         if remaining.is_zero() {
@@ -207,6 +219,17 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
             });
         }
         Ok(remaining)
+    }
+
+    #[cfg(feature = "shadow")]
+    pub(crate) fn original_amounts(&self) -> &BTreeMap<K, u64> {
+        &self.payers[0].lease.amounts
+    }
+
+    // Shadow reservations have identical limits and no independent dispatches.
+    #[cfg(feature = "shadow")]
+    pub(crate) fn record_usage(&self, used: [u64; N]) {
+        self.state.lock().unwrap().used = used;
     }
 
     /// Debit all dimensions together immediately before dispatching external work.
@@ -239,6 +262,10 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
 
 impl<K, const N: usize> Drop for Reservation<K, N> {
     fn drop(&mut self) {
+        #[cfg(feature = "shadow")]
+        if let Some(sample) = self.shadow.take() {
+            sample.finish(self.state.get_mut().map_or(self.limits, |state| state.used));
+        }
         // Poisoned counters cannot justify a refund. Lease drop charges maxima.
         let Ok(state) = self.state.get_mut() else {
             return;
