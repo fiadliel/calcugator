@@ -46,7 +46,7 @@ the operation.
 
 | Client | Clock and cleanup | Settlement |
 | --- | --- | --- |
-| `MemoryClient::new` | Advances elapsed time before reserve and settlement. Sweeps up to four due records per admission. | Synchronous. Leases default to 60 seconds. |
+| `MemoryClient::new` | Advances elapsed time before reserve, renewal and settlement. Sweeps up to four due records per admission. | Synchronous. Leases default to 60 seconds. |
 | `MemoryClient::manual` | `advance` moves both the store and dispatch clocks and sweeps up to 256 records. | Same as the automatic client. |
 | `redis::RedisClient::new` | Uses Redis time. Run the [Redis sweeper](#redis-sweeper) independently. | Spawns a Tokio task with two attempts of up to 350 ms each within 800 ms. |
 
@@ -329,6 +329,8 @@ You choose the resource order and use it in every array. With
 | `Charge::Meter(i)` | Charges the usage at index `i`. Each payer on that meter must reserve exactly `limits[i]`. |
 | `Charge::Fixed` | Reports the full debit even when the operation dispatches no work. The bucket policy determines when capacity returns. |
 | `attach` | Adds a lease before dispatch. After the first successful dispatch, even a fully refunded one, it returns `Error::AlreadyDispatched` and submits zero usage for the new lease. |
+| `remaining` | Returns the shortest confirmed dispatch interval across all leases, after subtracting the margin. |
+| `renew` | Requests a total lifetime for each lease in attachment order. See [renewal](#renew-a-long-running-call). |
 | `dispatch` | Debits every resource together. Returns `Error::BudgetExceeded` if any limit would be exceeded or `Error::Closed` if any lease has at most the dispatch margin left. |
 | `Dispatch::finish` | Refunds the difference between the dispatch maximum and confirmed usage. An overrun in any resource returns `Error::BudgetExceeded` and retains every maximum for that dispatch. |
 
@@ -373,21 +375,70 @@ cutoff, the store rejects the ID with `Error::OutsideWindow`.
 
 ### Renew a long-running call
 
-Use the store API directly for renewable work. Keep the original
-`Request` and call `store.renew(&request, Duration::from_secs(30)).await?`
-before the current deadline. For example, with a 10-second lease, renewing
-at 7 seconds leaves 23 seconds. Retrying at 8 seconds leaves 22 seconds.
-Send a larger target for the next heartbeat. The maximum **total**
-lifetime is `MAX_LEASE_TTL` (4,294,967,295 ms).
+Call `reservation.renew(lifetime).await` before the current dispatch
+interval runs out. You can renew while a dispatch ticket is in flight.
+The target is the **total lifetime from each lease's admission**. It
+includes any time you need for settlement. Use a larger target for each
+new heartbeat and repeat the same target when retrying a lost reply.
+Use positive whole milliseconds up to `MAX_LEASE_TTL` (4,294,967,295 ms).
 
-Continue only on `Status::Open`. Measure its remaining time from the
-monotonic start of the renewal call and allow for clock drift. If you lose
-the response, retry the same target while the last confirmed lease is safe.
-Stop the work if you can't confirm an extension in time. Stop heartbeats
-before settlement or grant finalization. Keep sweeping independently.
+This example uses the manual memory clock to simulate an eight-second
+call. The original lease lasts 10 seconds. At 7 seconds, renewal to 30
+seconds leaves 22.9 seconds for dispatch after the 100 ms margin.
 
-The high-level clients use fixed deadlines. A separate store renewal
-doesn't refresh a remote `Lease::remaining()` or a local dispatch guard.
+```rust
+use calcugator::{Bucket, Charge, MemoryClient, Policy};
+use std::time::Duration;
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct Credits;
+
+impl Bucket for Credits {
+    fn policy(&self) -> Policy {
+        Policy::Allowance { capacity: 10 }
+    }
+}
+
+futures::executor::block_on(async {
+    let client = MemoryClient::manual(|_| Charge::Meter(0))
+        .with_lease_ttl(Duration::from_secs(10))?;
+    let reservation = client.reserve_one(Credits, 6).await?;
+    let call = reservation.dispatch([6])?;
+    client.advance(Duration::from_secs(7))?;
+    let left = reservation.renew(Duration::from_secs(30)).await?;
+    assert_eq!(left, Duration::from_millis(22_900));
+    client.advance(Duration::from_secs(1))?;
+    call.finish([4])?;
+    drop(reservation);
+    assert_eq!(client.usage(&Credits)?.available(), 6);
+    Ok::<(), Box<dyn std::error::Error>>(())
+}).unwrap();
+```
+
+Renewal preserves the original resource limits, usage and charge mappings.
+`Reservation::remaining()` and successful renewal return the shortest
+confirmed time left **after** the dispatch margin. For a standalone
+`Lease`, `renew` and `remaining` return the time before subtracting any margin.
+A remote estimate counts from the start of the successful RPC. Use the
+handle that owns dispatch to renew. A separate `QuotaStore::renew` call
+can't update a remote handle's clock.
+
+#### Handle partial renewal
+
+The reservation renews the original lease first, followed by each
+attachment. Calls to separate stores commit independently. On failure,
+`RenewalError::confirmed` counts the successful calls before the first
+failure. `RenewalError::error` carries its cause. If all leases replied
+but the margin ran out, the count includes every lease and the error is
+`Error::Closed`.
+
+Confirmed extensions survive errors and cancellation. The failing call
+might also have committed. Later leases keep their previous deadlines.
+Dispatch checks all leases, including during renewal. Bound the heartbeat
+wait by the remaining safe interval. Stop work if you can't confirm an
+extension in time. Stop heartbeats before settlement, grant finalization
+or client shutdown. Keep sweeping independently.
+
 See the [portable renewal rules](contract.md#optional-lease-renewal).
 
 ## Recovery hints

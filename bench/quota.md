@@ -18,10 +18,62 @@ CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:57139/ \
   --test quota_bench -- --ignored --nocapture --test-threads=1
 ```
 
-Expect eight passing tests. Each row reports the median of nine round
+Expect eleven passing tests. Each row reports the median of nine round
 averages after one warmup round. Parentheses show the minimum and maximum
 round averages. These are elapsed times per completed operation, including
 when several workers run concurrently.
+
+## High-level renewal costs
+
+The largest repeatable change was in local dispatch on a Redis-backed
+reservation. A dispatch and finish pair took 3 ns more with one worker
+and 14.5 ns more with four workers sharing one reservation. Reused-client
+Redis admission changed by less than 1% in these runs.
+
+These results compare `2bc02dbd` with the high-level renewal changes
+on Rust 1.100.1, arm64 macOS and Redis 8.12.2 over loopback. Each cell
+shows the median of six process medians, with their range in parentheses.
+The two builds ran sequentially in alternating order against one disposable
+server. Both used the same probes except for `heartbeat_cost`, which
+requires the new API. The dispatch measurements exclude renewal traffic.
+
+| Four-payer operation | Before (ns/op) | With renewal support (ns/op) |
+| --- | ---: | ---: |
+| Memory admission | 171.5 (171–175) | 162 (162–164) |
+| Memory drop and settlement | 132 (130–136) | 134.5 (133–135) |
+| Memory dispatch and finish | 23 (23–24) | 23.5 (23–24) |
+| Memory dispatch and finish, four workers | 122.5 (65–125) | 128.5 (126–132) |
+| Redis-backed dispatch and finish | 23 (23–23) | 26 (26–27) |
+| Redis-backed dispatch and finish, four workers | 124.5 (120–127) | 139 (131–151) |
+| Redis admission, reused client | 47,073.5 (46,034–47,965) | 47,346.5 (46,900–47,884) |
+| Redis admission, reused client with plans | 51,596 (51,509–52,201) | 51,904.5 (51,493–52,731) |
+
+The `memory_phases` probe times 100 blocks of 64 admissions followed by
+64 drops per round. Admission includes building the payer map. Dropping
+an unused reservation refunds the full debit. Keeping 64 holds live
+changes the deadline index workload compared with [one reservation at
+a time](#in-memory-reservations).
+
+The `remote::handle_dispatch` probe reuses one four-payer reservation
+per backend. The single worker performs 200,000 dispatch and finish
+pairs per round. Four workers split 100,000 pairs, including barrier
+release and thread joins. The Redis-backed handle checks its deadline
+locally under a mutex while holding the dispatch lock. This probe includes
+both locks and scheduling, so it can't attribute the change to one lock.
+
+The `remote::heartbeat_cost` probe increases the requested total lifetime
+by 1 ms on every call, starting from 120 seconds. Each round measures
+10,000 renewals in memory or 100 on a reused Redis connection. One
+successful renewal took 83 ns (81–84) in memory and 41.1 µs (40.3–42.1)
+on Redis. These samples cover one lease. [Attached leases](../docs/reference/quota.md#handle-partial-renewal)
+renew sequentially, so budget for each store call.
+
+Keep the current deadline checks for ordinary workloads. At 100
+single-worker dispatches, the observed 3 ns difference adds about
+0.3 µs alongside a 47 µs Redis admission. For workloads with many
+workers sharing a single reservation, profile lock wait time before
+changing the deadline representation. Preserve terminal closure and
+out-of-order reply handling in any comparison.
 
 ## Live reports
 

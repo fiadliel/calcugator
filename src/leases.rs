@@ -185,7 +185,101 @@ impl<K: Bucket> SettlementReport<K, MemoryStore<K>> {
 
 pub(crate) mod reservation;
 
-type Close<K> = Box<dyn FnOnce(BTreeMap<K, u64>) + Send + Sync>;
+pub(crate) type Renewal<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+
+// Keep the original request in the same owner for renewal and eventual settlement.
+pub(crate) trait LeaseControl<K>: Send + Sync {
+    fn remaining(&self) -> Duration;
+    fn renew(&self, lifetime: Duration) -> Renewal<'_>;
+    fn close(self: Box<Self>, usage: BTreeMap<K, u64>);
+}
+
+struct StoreLease<K, S, F> {
+    store: Arc<S>,
+    request: Request<K>,
+    deadline: Mutex<Deadline>,
+    close: F,
+}
+
+#[derive(Clone, Copy)]
+enum Deadline {
+    Real {
+        sampled: std::time::Instant,
+        until: std::time::Instant,
+    },
+    Manual,
+    Closed,
+}
+
+impl<K: Send + Sync, S: QuotaStore<K>, F> LeaseControl<K> for StoreLease<K, S, F>
+where
+    F: FnOnce(SettlementReport<K, S>) + Send + Sync,
+{
+    fn remaining(&self) -> Duration {
+        let Ok(deadline) = self.deadline.lock().map(|guard| *guard) else {
+            return Duration::ZERO;
+        };
+        match deadline {
+            Deadline::Real { until, .. } => {
+                until.saturating_duration_since(std::time::Instant::now())
+            }
+            Deadline::Manual => self
+                .store
+                .local_remaining(self.request.id)
+                .unwrap_or_default(),
+            Deadline::Closed => Duration::ZERO,
+        }
+    }
+
+    fn renew(&self, lifetime: Duration) -> Renewal<'_> {
+        Box::pin(async move {
+            let started = std::time::Instant::now();
+            let reply = self.store.renew(&self.request, lifetime).await;
+            let mut deadline = self.deadline.lock().map_err(|_| Error::Internal)?;
+            match reply {
+                Ok(Status::Open { remaining }) => {
+                    match *deadline {
+                        Deadline::Closed => return Err(Error::Closed),
+                        // A newer sample can reveal a forward clock jump. Never
+                        // replace it with an older reply delivered out of order.
+                        Deadline::Real { sampled, .. } if started >= sampled => {
+                            *deadline = Deadline::Real {
+                                sampled: started,
+                                until: started
+                                    .checked_add(remaining)
+                                    .ok_or(Error::InvalidDuration)?,
+                            };
+                        }
+                        Deadline::Manual | Deadline::Real { .. } => {}
+                    }
+                    Ok(())
+                }
+                Ok(Status::Closed(_)) => {
+                    *deadline = Deadline::Closed;
+                    Err(Error::Closed)
+                }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        Error::OutsideWindow | Error::Unknown | Error::Conflict | Error::Closed
+                    ) {
+                        *deadline = Deadline::Closed;
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    fn close(self: Box<Self>, usage: BTreeMap<K, u64>) {
+        (self.close)(SettlementReport {
+            store: self.store,
+            request: self.request,
+            usage,
+        });
+    }
+}
 
 /// A single dispatch right. Dropping without a usage report charges the maximum.
 /// The close handler must never panic or block on network I/O.
@@ -193,26 +287,19 @@ type Close<K> = Box<dyn FnOnce(BTreeMap<K, u64>) + Send + Sync>;
 pub struct Lease<K> {
     pub(crate) configs: BTreeMap<K, BucketConfig>,
     amounts: BTreeMap<K, u64>,
-    close: Option<Close<K>>,
-    deadline: Deadline,
-}
-
-pub(crate) enum Deadline {
-    Real(std::time::Instant),
-    Manual(Box<dyn Fn() -> Duration + Send + Sync>),
+    control: Option<Box<dyn LeaseControl<K>>>,
 }
 
 impl<K: Bucket + Send + Sync + 'static> Lease<K> {
-    pub(crate) fn with_close(
+    pub(crate) fn new(
         amounts: BTreeMap<K, u64>,
-        deadline: Deadline,
-        close: impl FnOnce(BTreeMap<K, u64>) + Send + Sync + 'static,
+        configs: BTreeMap<K, BucketConfig>,
+        control: impl LeaseControl<K> + 'static,
     ) -> Self {
         Self {
             amounts,
-            configs: BTreeMap::new(),
-            deadline,
-            close: Some(Box::new(close)),
+            configs,
+            control: Some(Box::new(control)),
         }
     }
 
@@ -244,26 +331,25 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
         };
         let id = request.id;
         let deadline = if store.local_remaining(id).is_some() {
-            let clock = store.clone();
-            Deadline::Manual(Box::new(move || {
-                clock.local_remaining(id).unwrap_or_default()
-            }))
+            Deadline::Manual
         } else {
-            Deadline::Real(
-                started
+            Deadline::Real {
+                sampled: started,
+                until: started
                     .checked_add(remaining)
                     .ok_or(Error::InvalidDuration)?,
-            )
+            }
         };
-        let configs = request.configs.clone();
-        let mut lease = Self::with_close(request.amounts.clone(), deadline, move |usage| {
-            close(SettlementReport {
+        let lease = Self::new(
+            request.amounts.clone(),
+            request.configs.clone(),
+            StoreLease {
                 store,
                 request,
-                usage,
-            });
-        });
-        lease.configs = configs;
+                deadline: Mutex::new(deadline),
+                close,
+            },
+        );
         if lease.remaining().is_zero() {
             lease.settle(|_, _| 0)?;
             return Err(Error::Closed.into());
@@ -276,9 +362,30 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
     /// Allow a clock margin and check again before each external dispatch.
     #[must_use]
     pub fn remaining(&self) -> Duration {
-        match &self.deadline {
-            Deadline::Real(at) => at.saturating_duration_since(std::time::Instant::now()),
-            Deadline::Manual(remaining) => remaining(),
+        self.control
+            .as_ref()
+            .map_or(Duration::ZERO, |control| control.remaining())
+    }
+
+    /// Request a total lifetime from admission, including time already used.
+    /// Returns the confirmed time remaining. Retry the same target after a lost reply.
+    /// Renewal never resets usage or permits another owner to dispatch.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidDuration`] for invalid targets, [`Error::Closed`]
+    /// on a terminal lease, or the store error. A timeout can hide a commit.
+    pub async fn renew(&self, lifetime: Duration) -> Result<Duration, Error> {
+        validate_ttl(lifetime)?;
+        self.control
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .renew(lifetime)
+            .await?;
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            Err(Error::Closed)
+        } else {
+            Ok(remaining)
         }
     }
 
@@ -298,8 +405,8 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
             }
             report.insert(key.clone(), used);
         }
-        if let Some(close) = self.close.take() {
-            close(report);
+        if let Some(control) = self.control.take() {
+            control.close(report);
         }
         Ok(())
     }
@@ -307,8 +414,8 @@ impl<K: Bucket + Send + Sync + 'static> Lease<K> {
 
 impl<K> Drop for Lease<K> {
     fn drop(&mut self) {
-        if let Some(close) = self.close.take() {
-            close(std::mem::take(&mut self.amounts));
+        if let Some(control) = self.control.take() {
+            control.close(std::mem::take(&mut self.amounts));
         }
     }
 }

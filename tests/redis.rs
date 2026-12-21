@@ -751,6 +751,7 @@ async fn redis_client_keeps_admission_mapping_across_publication() {
     )
     .await
     .unwrap();
+    assert!(hold.renew(Duration::from_secs(30)).await.unwrap() > Duration::from_secs(10));
     hold.dispatch([4]).unwrap().finish([1]).unwrap();
     let mut drain = std::pin::pin!(client.shutdown());
     assert!(futures::poll!(&mut drain).is_pending());

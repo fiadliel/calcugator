@@ -842,3 +842,133 @@ async fn malformed_reservations_fail_before_acquisition() {
     ));
     assert_eq!(events.try_iter().count(), 0);
 }
+
+#[tokio::test]
+async fn local_heartbeat_preserves_dispatches_and_moves_the_cleanup_ticket() {
+    use calcugator::{MemoryClient, RenewalError};
+    let client = MemoryClient::manual(METERED)
+        .with_lease_ttl(Duration::from_secs(2))
+        .unwrap();
+    let hold = client.reserve_one(Global, 4).await.unwrap();
+    let ticket = hold.dispatch([3]).unwrap();
+    client.advance(Duration::from_secs(1)).unwrap();
+    assert_eq!(hold.remaining(), Duration::from_millis(900));
+    assert_eq!(
+        hold.renew(Duration::ZERO).await,
+        Err(RenewalError {
+            confirmed: 0,
+            error: Error::InvalidDuration
+        })
+    );
+    assert_eq!(
+        hold.renew(Duration::from_secs(5)).await,
+        Ok(Duration::from_millis(3900))
+    );
+    client.advance(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        hold.renew(Duration::from_secs(4)).await,
+        Ok(Duration::from_millis(1900))
+    );
+    assert_eq!(client.usage(&Global).unwrap().available(), 0);
+    assert!(matches!(hold.dispatch([2]), Err(Error::BudgetExceeded)));
+    ticket.finish([1]).unwrap();
+    hold.dispatch([2]).unwrap().finish([1]).unwrap();
+    drop(hold);
+    assert_eq!(client.usage(&Global).unwrap().available(), 2);
+
+    let abandoned = client.reserve_one(Global, 2).await.unwrap();
+    abandoned.renew(Duration::from_secs(4)).await.unwrap();
+    client.advance(Duration::from_secs(4)).unwrap();
+    assert_eq!(abandoned.remaining(), Duration::ZERO);
+    assert_eq!(
+        abandoned
+            .renew(Duration::from_secs(8))
+            .await
+            .unwrap_err()
+            .error,
+        Error::Closed
+    );
+    assert!(matches!(abandoned.dispatch([1]), Err(Error::Closed)));
+    drop(abandoned);
+    assert_eq!(client.usage(&Global).unwrap().available(), 2);
+}
+
+#[tokio::test]
+async fn automatic_memory_heartbeat_updates_the_dispatch_clock() {
+    let client = calcugator::MemoryClient::new(METERED);
+    let hold = client.reserve_one(Global, 2).await.unwrap();
+    let before = hold.remaining();
+    assert!(hold.renew(Duration::from_secs(120)).await.unwrap() > before);
+    drop(hold);
+    assert_eq!(client.usage(&Global).unwrap().available(), 4);
+}
+
+#[tokio::test]
+async fn attached_heartbeat_uses_each_admission_and_checks_the_margin() {
+    use calcugator::RenewalError;
+    let first = Arc::new(MemoryStore::default());
+    let second = Arc::new(MemoryStore::default());
+    let lease = acquire(&first).await;
+    assert_eq!(
+        lease.renew(Duration::from_secs(3)).await.unwrap(),
+        Duration::from_secs(3)
+    );
+    let mut hold = Reservation::new(lease, [2, 1], Duration::from_millis(100), METERED).unwrap();
+    first.advance(Duration::from_secs(1)).unwrap();
+    hold.attach(acquire(&second).await).unwrap();
+    assert_eq!(
+        hold.renew(Duration::from_secs(5)).await.unwrap(),
+        Duration::from_millis(3900)
+    );
+    second.advance(Duration::from_millis(4900)).unwrap();
+    assert_eq!(hold.remaining(), Duration::ZERO);
+    assert_eq!(
+        hold.renew(Duration::from_secs(5)).await,
+        Err(RenewalError {
+            confirmed: 2,
+            error: Error::Closed,
+        })
+    );
+    assert!(matches!(hold.dispatch([1, 0]), Err(Error::Closed)));
+    assert_eq!(
+        hold.renew(Duration::from_secs(6)).await.unwrap(),
+        Duration::from_secs(1)
+    );
+    hold.dispatch([1, 0]).unwrap().finish([1, 0]).unwrap();
+    drop(hold);
+    for store in [first, second] {
+        assert_eq!(store.usage(&Global).unwrap().available(), 3);
+    }
+}
+
+#[tokio::test]
+async fn partial_heartbeat_stops_at_expired_attachment() {
+    use calcugator::RenewalError;
+    let first = Arc::new(MemoryStore::default());
+    let expired = Arc::new(MemoryStore::default());
+    let last = Arc::new(MemoryStore::default());
+    let mut hold =
+        Reservation::new(acquire(&first).await, [2, 1], Duration::ZERO, METERED).unwrap();
+    hold.attach(
+        Lease::acquire(expired.clone(), request(1, 1), |report| {
+            assert_eq!(report.send_now(), Ok(Outcome::Expired));
+        })
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    hold.attach(acquire(&last).await).unwrap();
+    expired.advance(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        hold.renew(Duration::from_secs(10)).await,
+        Err(RenewalError {
+            confirmed: 1,
+            error: Error::Closed,
+        })
+    );
+    assert_eq!(hold.remaining(), Duration::ZERO);
+    assert!(matches!(hold.dispatch([1, 0]), Err(Error::Closed)));
+    let id = request(1, 1).id;
+    assert_eq!(first.local_remaining(id), Some(Duration::from_secs(10)));
+    assert_eq!(last.local_remaining(id), Some(Duration::from_secs(2)));
+}

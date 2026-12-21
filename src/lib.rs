@@ -29,7 +29,7 @@ pub use report::{Availability, PayerReport, QuotaReport, QuotaReporter};
 pub use sliding::Precision;
 pub mod leases;
 pub mod telemetry;
-pub use leases::reservation::{Charge, Dispatch, Reservation};
+pub use leases::reservation::{Charge, Dispatch, RenewalError, Reservation};
 pub use telemetry::Telemetry;
 #[cfg(feature = "redis")]
 pub mod redis;

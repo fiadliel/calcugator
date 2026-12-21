@@ -166,6 +166,42 @@ fn memory_accounting() {
 
 #[test]
 #[ignore = "release timing probe"]
+fn memory_phases() {
+    // Time blocks of holds to amortize clock reads. Keep the same live set for each phase.
+    const BATCH: usize = 64;
+    const BLOCKS: usize = 100;
+    for payers in [1, 4] {
+        let client = client();
+        let mut holds = Vec::with_capacity(BATCH);
+        let mut admission = [0; 9];
+        let mut settlement = [0; 9];
+        for round in 0..10 {
+            let mut opening = Duration::ZERO;
+            let mut closing = Duration::ZERO;
+            for _ in 0..BLOCKS {
+                let start = Instant::now();
+                for _ in 0..BATCH {
+                    holds.push(reserve(&client, payers));
+                }
+                opening += start.elapsed();
+                let start = Instant::now();
+                holds.clear();
+                closing += start.elapsed();
+            }
+            if round > 0 {
+                let count = (BLOCKS * BATCH) as u128;
+                admission[round - 1] = opening.as_nanos() / count;
+                settlement[round - 1] = closing.as_nanos() / count;
+            }
+            assert_eq!(client.usage(&Payer(0)).unwrap().available(), 100_000);
+        }
+        print_samples(&format!("Memory admit {payers}"), &mut admission);
+        print_samples(&format!("Memory drop {payers}"), &mut settlement);
+    }
+}
+
+#[test]
+#[ignore = "release timing probe"]
 fn revision_cost() {
     use calcugator::BucketConfig;
     for payers in [1, 4] {
@@ -292,6 +328,60 @@ mod remote {
         fn redis_key(&self) -> String {
             self.0.to_string()
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "release timing probe with disposable CALCUGATOR_TEST_REDIS_URL"]
+    async fn handle_dispatch() {
+        let memory = client();
+        let remote =
+            RedisClient::new(store(), Duration::from_secs(60), |_| Charge::Meter(0)).unwrap();
+        let local = memory.reserve(charges(4), [100]).await.unwrap();
+        let shared = remote.reserve(charges(4), [100]).await.unwrap();
+        for (label, hold) in [("Memory dispatch", &local), ("Redis dispatch", &shared)] {
+            measure(label, 200_000, || {
+                let start = Instant::now();
+                for _ in 0..200_000 {
+                    dispatch(hold);
+                }
+                start.elapsed()
+            });
+            measure(&format!("{label}, 4 workers"), 100_000, || {
+                parallel(4, 25_000, |_| dispatch(hold))
+            });
+        }
+        drop(shared);
+        remote.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "release timing probe with disposable CALCUGATOR_TEST_REDIS_URL"]
+    async fn heartbeat_cost() {
+        let memory = client();
+        let remote =
+            RedisClient::new(store(), Duration::from_secs(60), |_| Charge::Meter(0)).unwrap();
+        let local = memory.reserve(charges(4), [100]).await.unwrap();
+        let shared = remote.reserve(charges(4), [100]).await.unwrap();
+        for (label, hold, calls) in [
+            ("Memory renew", &local, 10_000_u64),
+            ("Redis renew", &shared, 100),
+        ] {
+            let mut samples = [0; 9];
+            let mut target = Duration::from_secs(120);
+            for round in 0..10 {
+                let start = Instant::now();
+                for _ in 0..calls {
+                    target += Duration::from_millis(1);
+                    black_box(hold.renew(target).await.unwrap());
+                }
+                if round > 0 {
+                    samples[round - 1] = start.elapsed().as_nanos() / u128::from(calls);
+                }
+            }
+            print_samples(label, &mut samples);
+        }
+        drop(shared);
+        remote.shutdown().await;
     }
 
     #[tokio::test]

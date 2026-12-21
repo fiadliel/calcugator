@@ -23,6 +23,32 @@ struct DispatchState<const N: usize> {
     started: bool,
 }
 
+/// A reservation renewal stopped before confirming a safe dispatch interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenewalError {
+    /// Number of leases confirmed in attachment order, starting with the original.
+    /// The next lease may also have renewed if its response was lost.
+    pub confirmed: usize,
+    /// The first failure, or [`Error::Closed`] if the dispatch margin ran out.
+    pub error: Error,
+}
+
+impl std::fmt::Display for RenewalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Renewal failed after {} confirmed leases ({})",
+            self.confirmed, self.error
+        )
+    }
+}
+
+impl std::error::Error for RenewalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Tracks usage of `N` resources for one execution.
 ///
 /// Use the same resource order for the limits, dispatch maxima, and usage
@@ -142,6 +168,45 @@ impl<K: Bucket + Send + Sync + 'static, const N: usize> Reservation<K, N> {
         self.payers
             .iter()
             .any(|payer| payer.lease.remaining() <= self.margin)
+    }
+
+    /// Time left for dispatch on the earliest lease, after the safety margin.
+    /// This snapshot includes every attachment and can reach zero during renewal.
+    #[must_use]
+    pub fn remaining(&self) -> Duration {
+        self.payers
+            .iter()
+            .map(|payer| payer.lease.remaining())
+            .min()
+            .unwrap_or_default()
+            .saturating_sub(self.margin)
+    }
+
+    /// Request a total lifetime from each lease's own admission time.
+    /// Returns the shortest remaining dispatch interval after the margin.
+    /// In-flight dispatches retain their debits. No lock spans a store call.
+    ///
+    /// # Errors
+    /// Stops at the first failure in attachment order. Confirmed extensions
+    /// survive failure or cancellation. A lost reply can hide an extension.
+    /// Retry the same target while the last confirmed deadlines permit work.
+    /// Returns [`Error::Closed`] if no dispatch time remains after all replies.
+    pub async fn renew(&self, lifetime: Duration) -> Result<Duration, RenewalError> {
+        for (confirmed, payer) in self.payers.iter().enumerate() {
+            payer
+                .lease
+                .renew(lifetime)
+                .await
+                .map_err(|error| RenewalError { confirmed, error })?;
+        }
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Err(RenewalError {
+                confirmed: self.payers.len(),
+                error: Error::Closed,
+            });
+        }
+        Ok(remaining)
     }
 
     /// Debit all dimensions together immediately before dispatching external work.

@@ -575,3 +575,88 @@ async fn lost_overage_reply_and_competing_settlements() {
     assert_eq!(late, Ok(Outcome::Expired));
     balances(&direct, spent + 5, 0).await;
 }
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn attached_heartbeat_recovers_a_lost_reply_without_resetting_usage() {
+    use calcugator::{MemoryClient, RenewalError};
+    let server = Server::new();
+    server.advance_to(START);
+    let direct = server.store();
+    direct.issue(0).await.unwrap();
+    let (store, cut) = server.cut("renew", Cut::After);
+    let remote = client(Arc::new(store));
+    let local = MemoryClient::manual(|key| {
+        if *key == Credits {
+            Charge::Meter(0)
+        } else {
+            Charge::Fixed
+        }
+    })
+    .with_lease_ttl(Duration::from_secs(2))
+    .unwrap();
+    let mut hold = local.reserve_one(Credits, 5).await.unwrap();
+    hold.attach(remote.lease(amounts(5)).await.unwrap())
+        .unwrap();
+    let ticket = hold.dispatch([4]).unwrap();
+    let target = Duration::from_secs(30);
+    assert_eq!(
+        hold.renew(target).await,
+        Err(RenewalError {
+            confirmed: 1,
+            error: Error::Unavailable
+        })
+    );
+    cut.join().unwrap();
+    assert!(hold.remaining() < Duration::from_millis(LEASE_MS));
+    local.advance(Duration::from_secs(3)).unwrap();
+    server.advance_to(START + LEASE_MS);
+    assert_eq!(direct.sweep(ONE).await, Ok(0));
+    assert!(hold.renew(target).await.unwrap() > Duration::from_secs(15));
+    assert!(matches!(hold.dispatch([2]), Err(Error::BudgetExceeded)));
+    ticket.finish([2]).unwrap();
+    hold.dispatch([1]).unwrap().finish([1]).unwrap();
+    drop(hold);
+    remote.shutdown().await;
+    balances(&direct, 3, 0).await;
+    assert_eq!(local.usage(&Credits).unwrap().available(), LIMIT - 3);
+}
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn renewal_honors_the_remote_clock_and_terminal_outcomes() {
+    let server = Server::new();
+    server.advance_to(START);
+    let store = Arc::new(server.store());
+    let remote = client(store.clone());
+    let hold = remote.reserve(amounts(5), [5]).await.unwrap();
+    let target = Duration::from_secs(30);
+    assert!(hold.renew(target).await.unwrap() > Duration::from_secs(25));
+    {
+        // Leave the first reply unread until a newer sample observes the clock jump.
+        let mut old = std::pin::pin!(hold.renew(target));
+        assert!(futures::poll!(&mut old).is_pending());
+        // A second command on the same connection fences the earlier call.
+        store.issue(1).await.unwrap();
+        server.advance_to(START + 25_000);
+        let remaining = hold.renew(target).await.unwrap();
+        assert!(remaining <= Duration::from_secs(5));
+        assert!(old.await.unwrap() <= remaining);
+    }
+    {
+        let mut cancelled = std::pin::pin!(hold.renew(target));
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        assert!(hold.remaining() <= Duration::from_secs(5));
+    }
+    server.advance_to(START + 30_000);
+    assert_eq!(
+        hold.renew(Duration::from_secs(40)).await.unwrap_err().error,
+        Error::Closed
+    );
+    assert_eq!(hold.remaining(), Duration::ZERO);
+    assert!(matches!(hold.dispatch([1]), Err(Error::Closed)));
+    drop(hold);
+    remote.shutdown().await;
+    assert_eq!(store.sweep(ONE).await, Ok(1));
+    balances(&store, 5, 0).await;
+}

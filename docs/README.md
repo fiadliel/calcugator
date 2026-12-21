@@ -14,6 +14,7 @@ to charge a single payer and refund unused credits.
 
 - [Portable quota store contract](reference/contract.md)
 - [Clients and backend capabilities](reference/quota.md)
+- [Renew a long-running call](reference/quota.md#renew-a-long-running-call)
 - [Redis sweeper](reference/quota.md#redis-sweeper)
 - [Overage settlement](reference/overage.md)
 - [Best-effort telemetry](reference/telemetry.md)

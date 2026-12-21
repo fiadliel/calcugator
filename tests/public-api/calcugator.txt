@@ -29,6 +29,7 @@ pub struct calcugator::leases::Lease<K>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::leases::Lease<K>
 pub async fn calcugator::leases::Lease<K>::acquire<S: calcugator::leases::QuotaStore<K> + 'static>(alloc::rcs::arc::Arc<S>, calcugator::leases::Request<K>, impl core::ops::function::FnOnce(calcugator::leases::SettlementReport<K, S>) + core::marker::Send + core::marker::Sync + 'static) -> core::result::Result<Self, calcugator::ReserveError<K>>
 pub fn calcugator::leases::Lease<K>::remaining(&self) -> core::time::Duration
+pub async fn calcugator::leases::Lease<K>::renew(&self, core::time::Duration) -> core::result::Result<core::time::Duration, calcugator::Error>
 pub fn calcugator::leases::Lease<K>::settle(self, impl core::ops::function::Fn(&K, u64) -> u64) -> core::result::Result<(), calcugator::Error>
 impl<K> core::ops::drop::Drop for calcugator::leases::Lease<K>
 pub fn calcugator::leases::Lease<K>::drop(&mut self)
@@ -452,6 +453,7 @@ pub struct calcugator::Lease<K>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::leases::Lease<K>
 pub async fn calcugator::leases::Lease<K>::acquire<S: calcugator::leases::QuotaStore<K> + 'static>(alloc::rcs::arc::Arc<S>, calcugator::leases::Request<K>, impl core::ops::function::FnOnce(calcugator::leases::SettlementReport<K, S>) + core::marker::Send + core::marker::Sync + 'static) -> core::result::Result<Self, calcugator::ReserveError<K>>
 pub fn calcugator::leases::Lease<K>::remaining(&self) -> core::time::Duration
+pub async fn calcugator::leases::Lease<K>::renew(&self, core::time::Duration) -> core::result::Result<core::time::Duration, calcugator::Error>
 pub fn calcugator::leases::Lease<K>::settle(self, impl core::ops::function::Fn(&K, u64) -> u64) -> core::result::Result<(), calcugator::Error>
 impl<K> core::ops::drop::Drop for calcugator::leases::Lease<K>
 pub fn calcugator::leases::Lease<K>::drop(&mut self)
@@ -544,11 +546,29 @@ pub fn calcugator::QuotaReport<K>::eq(&self, &Self) -> bool
 impl<K: core::cmp::PartialEq> core::marker::StructuralPartialEq for calcugator::QuotaReport<K>
 impl<K: core::fmt::Debug> core::fmt::Debug for calcugator::QuotaReport<K>
 pub fn calcugator::QuotaReport<K>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct calcugator::RenewalError
+pub calcugator::RenewalError::confirmed: usize
+pub calcugator::RenewalError::error: calcugator::Error
+impl core::clone::Clone for calcugator::RenewalError
+pub fn calcugator::RenewalError::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::RenewalError
+impl core::cmp::PartialEq for calcugator::RenewalError
+pub fn calcugator::RenewalError::eq(&self, &Self) -> bool
+impl core::error::Error for calcugator::RenewalError
+pub fn calcugator::RenewalError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for calcugator::RenewalError
+pub fn calcugator::RenewalError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for calcugator::RenewalError
+pub fn calcugator::RenewalError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::RenewalError
+impl core::marker::StructuralPartialEq for calcugator::RenewalError
 pub struct calcugator::Reservation<K, const N: usize>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static, const N: usize> calcugator::Reservation<K, N>
 pub fn calcugator::Reservation<K, N>::attach(&mut self, calcugator::leases::Lease<K>) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::Reservation<K, N>::dispatch(&self, [u64; N]) -> core::result::Result<calcugator::Dispatch<'_, N>, calcugator::Error>
 pub fn calcugator::Reservation<K, N>::new(calcugator::leases::Lease<K>, [u64; N], core::time::Duration, fn(&K) -> calcugator::Charge) -> core::result::Result<Self, calcugator::Error>
+pub fn calcugator::Reservation<K, N>::remaining(&self) -> core::time::Duration
+pub async fn calcugator::Reservation<K, N>::renew(&self, core::time::Duration) -> core::result::Result<core::time::Duration, calcugator::RenewalError>
 impl<K, const N: usize> core::ops::drop::Drop for calcugator::Reservation<K, N>
 pub fn calcugator::Reservation<K, N>::drop(&mut self)
 pub struct calcugator::Telemetry(_)

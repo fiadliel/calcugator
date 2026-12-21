@@ -1,10 +1,14 @@
 use crate::{
     Bucket, BucketConfig, Buckets, Capabilities, Charge, Error, GrantSettlement, Lease, MemoryHold,
-    QuotaAdmin, Reservation, ReserveError, leases::Deadline,
+    QuotaAdmin, Reservation, ReserveError,
+    leases::{LeaseControl, Renewal},
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -131,6 +135,71 @@ impl<K: Bucket> Local<K> {
             }
         }
         self.telemetry.attempt("settle", start);
+    }
+}
+
+struct LocalLease<K: Bucket> {
+    local: Arc<Mutex<Local<K>>>,
+    admitted: Duration,
+    started: Option<Instant>,
+    id: u64,
+    // Updates serialize under the local lock. Real-time dispatch only reads the lifetime.
+    lifetime_ms: AtomicU32,
+}
+
+impl<K: Bucket> LocalLease<K> {
+    fn lifetime(&self) -> Duration {
+        Duration::from_millis(u64::from(self.lifetime_ms.load(Ordering::Relaxed)))
+    }
+
+    fn ticket(&self) -> Ticket {
+        (self.admitted + self.lifetime(), self.id)
+    }
+
+    fn extend(&self, local: &mut Local<K>, lifetime: Duration) -> Result<(), Error> {
+        local.refresh()?;
+        let ticket = self.ticket();
+        if local.now >= ticket.0 {
+            return Err(Error::Closed);
+        }
+        let target = self
+            .admitted
+            .checked_add(lifetime)
+            .ok_or(Error::InvalidDuration)?;
+        if target > ticket.0 {
+            let ms = u32::try_from(lifetime.as_millis()).map_err(|_| Error::InvalidDuration)?;
+            let hold = local.holds.remove(&ticket).ok_or(Error::Closed)?;
+            local.holds.insert((target, self.id), hold);
+            self.lifetime_ms.store(ms, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+impl<K: Bucket + Send + Sync> LeaseControl<K> for LocalLease<K> {
+    fn remaining(&self) -> Duration {
+        match self.started {
+            Some(start) => self.lifetime().saturating_sub(start.elapsed()),
+            None => self.local.lock().map_or(Duration::ZERO, |local| {
+                self.ticket().0.saturating_sub(local.now)
+            }),
+        }
+    }
+
+    fn renew(&self, lifetime: Duration) -> Renewal<'_> {
+        Box::pin(async move {
+            let mut local = self.local.lock().map_err(|_| Error::Internal)?;
+            let start = local.telemetry.start();
+            let result = self.extend(&mut local, lifetime);
+            local.telemetry.attempt("renew", start);
+            result
+        })
+    }
+
+    fn close(self: Box<Self>, usage: BTreeMap<K, u64>) {
+        if let Ok(mut local) = self.local.lock() {
+            local.close(self.ticket(), &usage);
+        }
     }
 }
 
@@ -336,7 +405,8 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         }
         let charges = Reservation::charges(&amounts, &configs, limits, self.charge)?;
         let started = Instant::now();
-        let deadline = started.checked_add(self.ttl).ok_or(Error::Internal)?;
+        let lifetime_ms =
+            u32::try_from(self.ttl.as_millis()).map_err(|_| Error::InvalidDuration)?;
         let local = self.local.clone();
         let debits = Buckets::prepare(&amounts);
         let mut state = local.lock().map_err(|_| Error::Internal)?;
@@ -349,23 +419,20 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         }
         let ticket = result?;
         state.telemetry.reserved();
-        let deadline = if state.start.is_none() {
-            let clock = local.clone();
-            Deadline::Manual(Box::new(move || {
-                clock
-                    .lock()
-                    .map_or(Duration::ZERO, |state| ticket.0.saturating_sub(state.now))
-            }))
-        } else {
-            Deadline::Real(deadline)
-        };
+        let admitted = state.now;
+        let started = state.start.map(|_| started);
         drop(state);
-        let mut lease = Lease::with_close(amounts, deadline, move |usage| {
-            if let Ok(mut state) = local.lock() {
-                state.close(ticket, &usage);
-            }
-        });
-        lease.configs = configs;
+        let lease = Lease::new(
+            amounts,
+            configs,
+            LocalLease {
+                local,
+                admitted,
+                started,
+                id: ticket.1,
+                lifetime_ms: AtomicU32::new(lifetime_ms),
+            },
+        );
         Reservation::bind(lease, limits, MARGIN, self.charge, Ok(charges)).map_err(Into::into)
     }
 }
