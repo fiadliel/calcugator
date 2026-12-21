@@ -1,73 +1,54 @@
 # Calcugator
 
-Calcugator is an experimental Rust library for sharing resource budgets.
-A tool call can reserve credits from a tenant and a session while taking
-one provider slot. If any payer lacks capacity, the whole request fails
-without debiting the others.
+Calcugator is an experimental Rust library for enforcing quotas in API
+servers, agent runtimes, and job workers. Use it when several requests
+share a budget and you only know the actual cost after the work finishes.
 
-Use `MemoryClient` for one process. It has no runtime dependencies and
-loses its balances on restart. To share balances across servers, enable
-the optional `redis` feature and review the
-[Redis requirements](docs/reference/quota.md#redis-requirements).
+For example, an AI agent needs up to 5 credits from both a customer's
+monthly allowance and a session budget, plus one slot at a model provider.
+Calcugator reserves all three together. If the provider is busy, the
+request leaves both balances untouched.
 
-## Reserve and settle credits
+If the reservation succeeds, your application starts the call and enforces
+the 5-credit maximum. If the provider confirms a cost of 3, Calcugator
+charges 3 to each budget and releases the slot at settlement. If you lose
+the response, the call costs the full 5.
 
-Use Rust 1.100 or later. Calcugator is unpublished. If your application and
-Calcugator are sibling directories, add these entries to your application's
-`Cargo.toml`. This example uses `futures` to run the async call.
+## Try it locally
 
-```toml
-[dependencies]
-calcugator = { path = "../calcugator" }
-futures = "0.3"
+With Rust 1.100 or later, run the agent session example from the repository
+root. It uses an in-memory store and a simulated provider. You don't need
+Redis or API credentials.
+
+```sh
+cargo run --locked --example agent_session
 ```
 
-In a new binary application, replace `src/main.rs` with this file.
+The parent agent and its subagent spend 7 credits in total, including
+2 for a canceled call. All three provider slots become available again.
 
-```rust
-use calcugator::{Bucket, Charge, MemoryClient, Policy};
+To use Calcugator in your own application, follow
+[Reserve and settle your first credits](docs/tutorials/first-reservation.md).
+The crate is unpublished, so the tutorial uses a local path dependency.
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-struct Tenant(u64);
+## Choose a store
 
-impl Bucket for Tenant {
-    fn policy(&self) -> Policy {
-        Policy::Allowance { capacity: 10 }
-    }
-}
+| Where you enforce quotas | What to use |
+| --- | --- |
+| One process | Share a `MemoryClient` across requests. Balances disappear on restart. |
+| Several processes or servers | Enable the `redis` feature. Use Tokio, a writable Redis primary, and an independent [cleanup task](docs/reference/quota.md#redis-sweeper). Review the [Redis requirements](docs/reference/quota.md#redis-requirements) before deployment. |
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = MemoryClient::new(|_| Charge::Meter(0));
-    let hold = futures::executor::block_on(client.reserve_one(Tenant(7), 5))?;
-    let call = hold.dispatch([5])?;
-    // The provider confirms that the call used only 3 credits.
-    call.finish([3])?;
-    drop(hold);
-    let snapshot = client.usage(&Tenant(7))?;
-    assert_eq!(snapshot.available(), 7);
-    println!("{} credits left", snapshot.available());
-    Ok(())
-}
-```
+If a separate ledger owns the funds, use a [session grant](docs/how-to/ledger.md)
+to limit spending and reconcile the final charge with the ledger.
 
-Run `cargo run` from your application directory. Expect `7 credits left`.
-The reservation holds 5 credits until you drop it. Dropping the call
-without `finish` charges all 5. Share the client across requests so each
-call draws from the same balance.
+## Explore the documentation
 
-## Next steps
+- [Combine a credit allowance, daily limit, and concurrency limit](docs/how-to/reserve.md)
+- [Understand how reservations handle cancellation and expiry](docs/explanation/reservations.md)
+- [Compare quota policies](docs/reference/quota.md#bucket-policies)
+- [Browse all guides, references, and contributor docs](docs/README.md)
 
-- [Reserve several budgets together](docs/how-to/reserve.md).
-- [Run the agent session example](docs/how-to/agent-session.md) with memory or Redis.
-- [Try a stricter quota on live traffic](docs/how-to/shadow.md).
-- [Measure denials, latency and refunds](docs/reference/telemetry.md).
-- [Report live quota usage](docs/reference/quota.md#live-quota-usage).
-- [Read the portable store contract](docs/reference/contract.md) or
-  [run the conformance suite](docs/development/conformance.md).
-- [Run the Python example](examples/python/README.md) against Redis.
-- [Use the Redis protocol from another language](docs/reference/redis-protocol.md).
-- [Choose a policy](docs/reference/quota.md#bucket-policies) or
-  [handle a denial](docs/reference/quota.md#recovery-hints).
-- [Browse the documentation](docs/README.md) for API, testing, and contributor guides.
+## License
 
-Calcugator is dual-licensed under MIT or Apache-2.0.
+You can use Calcugator under either the [MIT license](LICENSE-MIT) or
+the [Apache License 2.0](LICENSE-APACHE).

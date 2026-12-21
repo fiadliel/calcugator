@@ -40,6 +40,6 @@ CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
 Check for the same balances. Before the final line, the example waits
 60 seconds for replay receipts to expire, then sweeps the store.
 
-In a service, [schedule sweeps](../reference/quota.md#redis-requirements)
+In a service, [schedule sweeps](../reference/quota.md#redis-sweeper)
 independently of workers. If the scheduler stops midway, resume closure
 with the original IDs and deadlines.

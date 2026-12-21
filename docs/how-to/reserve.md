@@ -4,8 +4,10 @@ To charge a tenant and a daily budget for the same work, map both keys
 to one meter. Reserve a provider slot in the same call so a busy provider
 can't tie up credits.
 
-Use the [README dependencies](../../README.md#reserve-and-settle-credits).
-Replace the example application's `src/main.rs` with this file.
+## Check that a denial leaves balances unchanged
+
+Use the [tutorial project](../tutorials/first-reservation.md).
+Replace the application's `src/main.rs` with this file.
 
 ```rust
 use calcugator::{Bucket, Charge, MemoryClient, Policy, QuotaReporter, Recovery};

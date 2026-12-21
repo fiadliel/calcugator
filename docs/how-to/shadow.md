@@ -4,8 +4,10 @@ Use a `ShadowClient` to count requests that a candidate policy would deny
 among requests the live client admits. Keep one wrapper per experiment and
 share it across requests.
 
-Enable the `shadow` feature. With the [README setup](../../README.md#reserve-and-settle-credits),
-use these dependencies in your application's `Cargo.toml`.
+## Test a candidate policy locally
+
+In the [tutorial project](../tutorials/first-reservation.md), replace the
+`[dependencies]` section of `Cargo.toml` to enable the `shadow` feature.
 
 ```toml
 [dependencies]
@@ -64,30 +66,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run `cargo run`. Expect `shadow_denied` and 7 credits left in the live
-allowance. In production, consume [events](../reference/telemetry.md#shadow-events)
-away from the request handler.
+Run `cargo run` from the application directory. The program prints
+`shadow_denied`. The assertion checks that the live balance is 7 credits.
+The candidate rejected the request because it needed 5 credits up front,
+even though the final cost was only 3.
+
+## Configure the experiment in your service
+
+1. Create a fresh candidate with `MemoryClient::new`. The wrapper rejects
+   manual clocks. Publish plans and create grants before you wrap the client.
+2. Map each live key and optional plan to a distinct candidate payer and
+   its expected plan. Return `None` for static policies. Keep the mapping
+   stable and avoid external calls.
+3. Allow two queue entries per simultaneous sample, plus space for renewals.
+   Each sample reserves one entry for settlement until the live hold drops.
+4. Consume [shadow events](../reference/telemetry.md#shadow-events) outside
+   the request handler.
+5. To end the experiment, drop the wrapper and all holds so the worker can
+   drain the queue and exit. Process exit can lose pending work.
 
 ## Interpret the results
 
-- Use a fresh `MemoryClient::new` for the candidate. The wrapper
-  rejects manual clocks. Publish candidate plans
-  and create any grants before moving it into the wrapper. Map each live
-  key and optional plan to a distinct candidate payer and its expected plan.
-  Return `None` for static policies. Keep each payer's mapping stable.
-- The worker replays the original payers, successful renewals and final
-  usage in queue order. It mirrors the original lease's confirmed renewal
-  even if a later attachment fails. Attachments only affect live enforcement.
-  A candidate denial
-  leaves candidate balances unchanged. Live denials never reach the worker,
-  so this experiment can't estimate gains from relaxing a limit.
-- Each wrapper has one worker thread and independent process-local balances,
-  even with a Redis live client. The candidate starts cold and uses worker
-  time. Other processes, queue delays, expiry and skipped samples can skew
-  results. Keep the mapper fast and avoid external calls. If the mapper
-  panics and Rust unwinds, the worker discards the sample and continues.
-  The panic hook still runs. A build with `panic = "abort"` exits on panic.
-- Allow two queue entries per simultaneous sample plus space for renewals.
-  Each sample reserves one entry for settlement until the live hold drops.
-  Dropping the wrapper and all holds lets the worker drain and exit.
-  Process exit can lose pending work.
+**Only live approvals reach the worker.** A candidate denial leaves
+candidate balances unchanged. The experiment can't tell you how many
+more requests a looser policy would admit.
+
+Each wrapper has one worker thread and its own in-memory balances, even
+when the live client uses Redis. The candidate starts with fresh balances
+and uses the worker's clock. Other processes, queue delays, expiry, and
+skipped samples can skew the results.
+
+The worker replays the original payers, successful renewals, and final
+usage in queue order. It mirrors a confirmed renewal of the original lease
+even if a later attachment fails. Attachments affect only live enforcement.
+
+If the mapping function panics and Rust unwinds, the worker discards the
+sample and continues. The panic hook still runs. A build with
+`panic = "abort"` exits on panic.

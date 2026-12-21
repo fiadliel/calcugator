@@ -17,6 +17,7 @@ simulate a lost response. You only need Rust and a local checkout.
 | Keep work running | [Renew a long-running call](how-to/renew.md) |
 | Manage agent spending | [Run the agent session example with memory or Redis](how-to/agent-session.md) |
 | Reconcile funds | [Settle a session grant with an external ledger](how-to/ledger.md) |
+| Release abandoned slots | [Run a Redis sweeper](how-to/sweep.md) |
 | Monitor usage | [Measure refunds in Rust](how-to/telemetry.md) |
 | Evaluate a policy | [Try a stricter quota on live traffic](how-to/shadow.md) |
 | Use Python | [Reserve credits from Python with Redis](../examples/python/README.md) |
@@ -53,7 +54,6 @@ cargo doc --locked --all-features --no-deps
   bursts, gradual refill, and limits on concurrent work.
 
 ## For contributors
-
 
 - [Run or port the conformance suite](development/conformance.md)
 - [Test Redis failure recovery](development/failures.md)

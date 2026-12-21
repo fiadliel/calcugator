@@ -4,6 +4,13 @@ The experimental `calcugator` crate reserves capacity in one or more
 buckets. A bucket tracks the available units for one payer, such as a
 tenant. A lease holds the reserved units until settlement or expiry.
 
+| Look up | Sections |
+| --- | --- |
+| Store limits | [Backend capabilities](#backend-capabilities), [clients](#clients), [live usage](#live-quota-usage) |
+| Budgets | [Policies](#bucket-policies), [plan changes](#tenant-plan-changes), [allowance retirement](#close-and-retire-an-allowance), [grants](#session-grants) |
+| Requests | [Reservations](#reservation-lifecycle), [leases](#lease-protocol), [recovery hints](#recovery-hints) |
+| Storage | [Memory](#memory-store), [replay window](#replay-window), [Redis](#redis-requirements), [sweeper](#redis-sweeper) |
+
 ## Backend capabilities
 
 Check `Capabilities::MEMORY.validate(policy)` or
@@ -375,45 +382,9 @@ cutoff, the store rejects the ID with `Error::OutsideWindow`.
 
 ### Renew a long-running call
 
-Call `reservation.renew(lifetime).await` before the current dispatch
-interval runs out. You can renew while a dispatch ticket is in flight.
-The target is the **total lifetime from each lease's admission**. It
-includes any time you need for settlement. Use a larger target for each
-new heartbeat and repeat the same target when retrying a lost reply.
-Use positive whole milliseconds up to `MAX_LEASE_TTL` (4,294,967,295 ms).
-
-This example uses the manual memory clock to simulate an eight-second
-call. The original lease lasts 10 seconds. At 7 seconds, renewal to 30
-seconds leaves 22.9 seconds for dispatch after the 100 ms margin.
-
-```rust
-use calcugator::{Bucket, Charge, MemoryClient, Policy};
-use std::time::Duration;
-
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
-struct Credits;
-
-impl Bucket for Credits {
-    fn policy(&self) -> Policy {
-        Policy::Allowance { capacity: 10 }
-    }
-}
-
-futures::executor::block_on(async {
-    let client = MemoryClient::manual(|_| Charge::Meter(0))
-        .with_lease_ttl(Duration::from_secs(10))?;
-    let reservation = client.reserve_one(Credits, 6).await?;
-    let call = reservation.dispatch([6])?;
-    client.advance(Duration::from_secs(7))?;
-    let left = reservation.renew(Duration::from_secs(30)).await?;
-    assert_eq!(left, Duration::from_millis(22_900));
-    client.advance(Duration::from_secs(1))?;
-    call.finish([4])?;
-    drop(reservation);
-    assert_eq!(client.usage(&Credits)?.available(), 6);
-    Ok::<(), Box<dyn std::error::Error>>(())
-}).unwrap();
-```
+`Reservation::renew` accepts a total lifetime from admission in whole
+milliseconds from 1 through `MAX_LEASE_TTL` (4,294,967,295 ms).
+See [Renew a long-running call](../how-to/renew.md) for a worked example.
 
 Renewal preserves the original resource limits, usage and charge mappings.
 `Reservation::remaining()` and successful renewal return the shortest
@@ -449,6 +420,16 @@ covers failures without an attributable payer. For example, a transport
 failure can leave the outcome unknown. The methods `payer()` and `recovery()`
 return these details when available.
 
+| `Recovery` variant | Recommended action |
+| --- | --- |
+| `RetryAfter { seconds }` | Wait for the estimated refill or window reset. |
+| `WaitForCapacity` | Wait for another reservation to release capacity. |
+| `RequestQuota` | Request more quota. Settled usage prevents admission. |
+| `ReduceRequest` | Lower the maximum to fit the payer's limit. |
+| `AllowanceClosed` | Stop issuing work for this key. |
+| `Backoff` | Pause before trying again. The service or lease is unavailable. |
+| `RefreshPlan` | Fetch the current plan before reserving again. |
+
 Both stores reject extra configuration keys before checking replay receipts
 or balances. For a valid set of keys, both report one decisive payer. A closed
 allowance takes precedence over a plan mismatch, followed by an oversized request, an exhausted
@@ -456,10 +437,7 @@ allowance, a live hold and a timed shortage. For timed shortages the payer
 with the longest delay wins. Ties follow the key's `Ord` order.
 
 Payer keys can contain tenant IDs, IP addresses or session IDs. The error's
-`Display` and `Debug` output omit them. Match `Recovery` to decide whether to wait,
-reduce the request, refresh the plan or stop issuing work. Only
-`RetryAfter` includes a delay. Check operation safety independently
-before retrying a request.
+`Display` and `Debug` output omit them. Before retrying, verify that repeating the operation is safe.
 
 ## Memory store
 
@@ -578,34 +556,9 @@ Script isolation does not roll back writes on a runtime error.
 
 ## Redis sweeper
 
-Run `RedisStore::run_sweeper` independently of workers so abandoned leases
-release capacity even when no requests arrive. One driver per namespace
-is usually enough. Multiple drivers can safely share a namespace. Each
-adds Redis traffic. You can also schedule `RedisStore::sweep` yourself.
-
-With the `redis` feature enabled, pass the driver a future that completes
-when cleanup should stop. This example starts a task on the current Tokio
-runtime. Keep its handle and monitor its result while serving requests.
-
-```rust,no_run
-# #[cfg(feature = "redis")]
-# async fn example(store: std::sync::Arc<calcugator::redis::RedisStore>) -> Result<(), Box<dyn std::error::Error>> {
-use calcugator::redis::SweeperConfig;
-use tokio::sync::oneshot;
-
-let (stop, stopped) = oneshot::channel::<()>();
-let sweeper = tokio::spawn(async move {
-    store.run_sweeper(SweeperConfig::default(), async {
-        let _ = stopped.await;
-    }).await
-});
-
-// Serve requests, then stop admission and await client.shutdown().
-let _ = stop.send(());
-sweeper.await??;
-# Ok(())
-# }
-```
+`RedisStore::run_sweeper` runs a cleanup loop until its shutdown future
+completes. `RedisStore::sweep` runs one batch. See
+[Run a Redis sweeper](../how-to/sweep.md) for a Tokio example.
 
 The driver starts immediately. A full batch triggers another call after
 yielding to Tokio. A smaller batch starts the idle delay. Each driver

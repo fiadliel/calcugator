@@ -16,10 +16,12 @@
 //! Attach [`Telemetry`] for bounded, best-effort observations.
 //! Use [`QuotaAdmin`] to publish plans and manage session grants. For direct
 //! control over replay and settlement, see the [`leases`] protocol.
-#![cfg_attr(doctest, doc = include_str!("../README.md"))]
+#![cfg_attr(doctest, doc = include_str!("../docs/tutorials/first-reservation.md"))]
+#![cfg_attr(doctest, doc = include_str!("../docs/how-to/renew.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/how-to/reserve.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/reference/quota.md"))]
-#![cfg_attr(doctest, doc = include_str!("../docs/reference/telemetry.md"))]
+#![cfg_attr(doctest, doc = include_str!("../docs/how-to/telemetry.md"))]
+#![cfg_attr(all(doctest, feature = "redis"), doc = include_str!("../docs/how-to/sweep.md"))]
 #![cfg_attr(all(doctest, feature = "shadow"), doc = include_str!("../docs/how-to/shadow.md"))]
 
 #[cfg(feature = "shadow")]

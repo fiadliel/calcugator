@@ -18,7 +18,7 @@ cargo test --locked --all-features --doc
 ```
 
 Expect all doctests to pass. The [crate source](../../src/lib.rs) includes
-the README, the multi-payer guide and the quota reference during doctests.
+the tutorial, Rust guides, and quota reference during doctests.
 When you add a page with Rust examples, include it there too. Keep each
 example in one place. Use `no_run` for code that needs a live service.
 
