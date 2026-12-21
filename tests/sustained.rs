@@ -1,6 +1,8 @@
 //! Opt-in real-time Redis admission and receipt cleanup probe.
 #![cfg(feature = "redis")]
 
+#[path = "sustained/groups.rs"]
+mod groups;
 #[path = "sustained/relay.rs"]
 mod relay;
 
@@ -155,9 +157,7 @@ async fn verify(
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "two replay windows, requires disposable loopback CALCUGATOR_TEST_REDIS_URL"]
-async fn sustained() {
+async fn with_store(run: impl AsyncFnOnce(Arc<RedisStore>, MultiplexedConnection, String)) {
     let url = std::env::var("CALCUGATOR_TEST_REDIS_URL").unwrap();
     let delay: u64 = std::env::var("CALCUGATOR_RTT_MS").map_or(1, |s| s.parse().unwrap());
     let (endpoint, task) = relay::start(&url, Duration::from_millis(delay));
@@ -170,11 +170,25 @@ async fn sustained() {
         })
         .unwrap(),
     );
-    let mut conn = redis::Client::open(url.as_str())
+    let conn = redis::Client::open(url.as_str())
         .unwrap()
         .get_multiplexed_async_connection()
         .await
         .unwrap();
+    println!("added {delay} ms RTT");
+    run(store, conn, prefix).await;
+    tokio::task::spawn_blocking(move || task.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "two replay windows, requires disposable loopback CALCUGATOR_TEST_REDIS_URL"]
+async fn sustained() {
+    with_store(measure).await;
+}
+
+async fn measure(store: Arc<RedisStore>, mut conn: MultiplexedConnection, prefix: String) {
     let client =
         RedisClient::new(store.clone(), Duration::from_secs(10), |_| Charge::Meter(0)).unwrap();
     store.issue(0).await.unwrap();
@@ -184,10 +198,7 @@ async fn sustained() {
         store.issue(nonce).await.unwrap();
         times.push(before.elapsed());
     }
-    println!(
-        "added {delay} ms RTT, idle issue p50/95/99 us {:?}",
-        percentiles(&mut times)
-    );
+    println!("idle issue p50/95/99 us {:?}", percentiles(&mut times));
     let start = Instant::now();
     let workload = async {
         let samples = join_all((0..WRITERS).map(|_| writer(&client, start))).await;
@@ -217,9 +228,4 @@ async fn sustained() {
         );
     }
     verify(&store, &mut conn, &prefix, total, swept).await;
-    drop(client);
-    drop(store);
-    tokio::task::spawn_blocking(move || task.join().unwrap())
-        .await
-        .unwrap();
 }

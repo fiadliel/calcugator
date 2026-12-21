@@ -89,3 +89,26 @@ The example above needs one client because every tenant draws on the
 same `Provider` slot. Splitting it across clients would multiply capacity.
 Keep all payers that need one atomic reservation or snapshot together.
 See the [contention measurements](../../bench/quota.md#contention).
+
+## Share a reservation across calls
+
+When one execution makes several calls against the same metered payers,
+reserve the total budget once. For example, for four calls capped at two
+units each, reserve eight units for each payer on meter 0 and pass
+`[8]` as the limit. Before each call, use `hold.dispatch([2])`. Enforce
+that maximum at the provider. If the provider confirms one unit, call
+`finish([1])` on the ticket. An unconfirmed call retains both units.
+
+Keep the reservation until the calls finish, then drop it to submit one
+settlement. With three confirmed one-unit calls and one unconfirmed
+two-unit call, each metered payer spends five units after settlement.
+Until then, a live report shows all eight units held. If the worker
+crashes before sending settlement, expiry charges all eight units.
+
+Use this pattern only when one admission decision and deadline cover the
+entire execution. A fixed charge applies once per reservation. A single
+concurrency slot can't enforce a separate slot for every parallel call.
+Keep independent requests on separate reservations when each needs its
+own plan check, fee, slot or cancellation outcome. You can issue those
+reservations concurrently through one shared Redis client. See the
+[dispatch comparison](../../bench/mixed-load.md#compare-independent-reservations-with-one-shared-reservation).

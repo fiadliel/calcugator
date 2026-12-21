@@ -120,7 +120,7 @@ advances the clock in its private namespace after timing ends.
 ```sh
 CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ CALCUGATOR_RTT_MS=1 \
   cargo test --release --locked -p calcugator --all-features \
-  --test sustained -- --ignored --nocapture --test-threads=1
+  --test sustained -- sustained --exact --ignored --nocapture --test-threads=1
 ```
 
 Repeat with `CALCUGATOR_RTT_MS=5`. The [loopback relay](../tests/sustained/relay.rs)
@@ -151,6 +151,8 @@ admission latencies in milliseconds.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 ms | 1.72 | 1 | 6,763 | 2.39 | 2.63 | 2.84 |
 | 1 ms | 1.72 | 2 | 6,776 | 2.29 | 3.39 | 4.61 |
+| 1 ms repeat | 1.70 | 1 | 6,709 | 2.39 | 2.64 | 3.54 |
+| 1 ms repeat | 1.70 | 2 | 6,663 | 2.32 | 3.56 | 4.62 |
 | 5 ms | 7.91 | 1 | 1,978 | 8.02 | 10.37 | 15.57 |
 | 5 ms | 7.91 | 2 | 1,840 | 8.09 | 12.75 | 19.10 |
 | 5 ms repeat | 7.65 | 1 | 1,826 | 8.41 | 10.56 | 16.64 |
@@ -163,13 +165,63 @@ Measure on your own network before choosing a concurrency limit.
 | Added RTT | Peak records | Peak overdue receipts | Swept during load | Sweep p99 in minute 2 | Shutdown |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1 ms | 413,972 | 6,823 | 406,361 | 5.19 ms | 1.95 ms |
+| 1 ms repeat | 402,418 | 6,992 | 402,946 | 5.16 ms | 2.10 ms |
 | 5 ms | 121,337 | 2,080 | 119,177 | 21.26 ms | 8.04 ms |
 | 5 ms repeat | 112,074 | 2,096 | 110,154 | 15.04 ms | 8.48 ms |
 
 Peaks are sampled. The client can reuse one issuance timestamp for a
-second, so many receipts can expire together. In all three runs, the
-sweeper caught up by shutdown. No leases remained open and all four
-balances returned to capacity. The probe checks that swept and retained
+second, so many receipts can expire together. In the 1 ms repeat, 6,489
+receipts were due when the sweeper stopped at two minutes. The other
+three runs ended with none due. Client shutdown waits for settlement
+and leaves receipt cleanup to the sweeper. No leases remained open and
+all four balances returned to capacity. The probe checks that swept and retained
 receipts account for every admission. It then advances the namespace
 clock by one replay window and sweeps the remaining receipts, checking
-that the receipt, deadline, cleanup and allowance reference indexes empty.
+that the receipt, deadline, cleanup and allowance reference indexes are empty.
+
+## Compare independent reservations with one shared reservation
+
+For independent requests, issue concurrent reservations through one
+`RedisClient`. Each keeps its own admission decision, deadline and receipt.
+For multiple calls within one bounded execution, you can
+[share a reservation](../docs/how-to/reserve.md#share-a-reservation-across-calls)
+to reduce receipt storage and settlement traffic.
+
+Run the [dispatch probe](../tests/sustained/groups.rs) against a disposable
+loopback server. Repeat with `CALCUGATOR_RTT_MS=5`.
+
+```sh
+CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ CALCUGATOR_RTT_MS=1 \
+  cargo test --release --locked -p calcugator --all-features \
+  --test sustained -- groups::dispatch_groups --exact --ignored --nocapture
+```
+
+Each mode runs three rounds of 256 calls on one warm client per round.
+Every call reserves up to two units and confirms one across the same
+four metered allowances. Independent calls within a group run concurrently
+over a multiplexed connection. Shared groups acquire one reservation for
+the sum of the maxima, then dispatch each call locally. The next group
+starts after the previous group drops its reservations. No provider work
+or time waiting to form a group is included.
+
+These runs used Rust 1.100.1 on arm64 macOS and Redis 8.12.2 with the
+[same delay relay](#sustain-traffic-through-receipt-cleanup). Rates
+include waiting for background settlement at the end of each round.
+Group p50 measures elapsed time through the last dispatch and drop.
+Receipt counts exclude one warmup reservation per round.
+
+| Calls per group | Reservation | Receipts per round | 1 ms added, calls/s | Group p50 (ms) | 5 ms added, calls/s | Group p50 (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Independent | 256 | 507 | 2.02 | 132 | 7.69 |
+| 4 | Independent | 256 | 1,435 | 2.91 | 473 | 8.31 |
+| 4 | Shared | 64 | 1,966 | 2.05 | 508 | 7.89 |
+| 16 | Independent | 256 | 3,879 | 3.70 | 1,674 | 8.59 |
+| 16 | Shared | 16 | 8,059 | 1.87 | 1,939 | 7.70 |
+
+At 5 ms of added delay, concurrent independent calls captured most of the
+throughput gain over sequential admission. Sharing a reservation reduced
+receipt counts by 94% for groups of 16. The tradeoff is that all 32 units
+must be available at once, and the store sees a single hold until settlement.
+The probe checks the receipt count and final charges across all four payers.
+It also checks an over-limit dispatch, an unconfirmed call and a partial
+refund before each timed round.
