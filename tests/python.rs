@@ -64,6 +64,16 @@ async fn replay_across_languages() {
     assert!(status.success());
     let usage = BTreeMap::from([(Provider, 1), (Tenant, 3)]);
     assert_eq!(store.settle(&request, &usage).await, Ok(Outcome::Settled));
+    let mut extra = request.clone();
+    extra.id.nonce = 43;
+    extra.amounts = BTreeMap::from([(Tenant, 1)]);
+    assert_eq!(store.usage(&Tenant).await.unwrap().available(), 0);
+    assert_eq!(
+        store
+            .settle_actual(&extra, &BTreeMap::from([(Tenant, 2)]))
+            .await,
+        Ok(Outcome::Settled)
+    );
     // Python already holds the only slot. A different ID would be denied.
     request.id.nonce = 42;
     assert_eq!(store.usage(&Provider).await.unwrap().available(), 0);
@@ -73,6 +83,6 @@ async fn replay_across_languages() {
         Ok(Status::Open { remaining }) if remaining > Duration::from_secs(45)
     ));
     assert_eq!(store.settle(&request, &usage).await, Ok(Outcome::Settled));
-    assert_eq!(store.usage(&Tenant).await.unwrap().available(), 4);
+    assert_eq!(store.usage(&Tenant).await.unwrap().available(), 2);
     assert_eq!(store.usage(&Provider).await.unwrap().available(), 1);
 }

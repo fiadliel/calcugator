@@ -168,11 +168,15 @@ class Store:
         if self.telemetry is None:
             return self._execute(args)
         args.append("observe")
-        operation = (
-            op
-            if op in ("reserve", "renew", "settle", "sweep", "time")
-            else ("read" if op in ("usage", "available", "report") else "admin")
-        )
+        match op:
+            case "settle_actual":
+                operation = "settle"
+            case "reserve" | "renew" | "settle" | "sweep" | "time":
+                operation = op
+            case "usage" | "available" | "report":
+                operation = "read"
+            case _:
+                operation = "admin"
         start = perf_counter_ns()
         try:
             return self._execute(args)
@@ -251,17 +255,28 @@ class Store:
         return self._apply(request, "renew", str(lifetime_ms))
 
     def settle(self, request: Request, usage: Mapping[str, int]) -> str:
-        # Send an invalid report as empty so the store can still resolve expired or conflicting replays.
+        return self._settle(request, usage, "settle")
+
+    def settle_actual(self, request: Request, usage: Mapping[str, int]) -> str:
+        """Charge verified usage, including overruns on positive consumable debits."""
+        return self._settle(request, usage, "settle_actual")
+
+    def _settle(
+        self, request: Request, usage: Mapping[str, int], operation: str
+    ) -> str:
+        # Redis checks per-payer restrictions and resolves expired or conflicting replays.
         valid = len(usage) == len(request.maxima) and all(
-            type(usage.get(k)) is int and 0 <= usage[k] <= n for k, n in request.maxima
+            type(usage.get(k)) is int and 0 <= usage[k] <= MAX_UNITS
+            for k, _ in request.maxima
         )
         report = compact([usage[k] for k, _ in request.maxima]) if valid else ""
-        result = self._apply(request, "settle", report)
+        result = self._apply(request, operation, report)
         if not isinstance(result, str):
             raise TypeError("Unexpected settlement reply")
         if self.telemetry is not None and result in (
             "expired",
             "invalid_usage",
+            "balance_overflow",
             "conflict",
             "outside_window",
             "unknown",
@@ -285,7 +300,14 @@ class Store:
             code = "settled"
         if code == "open":
             return {"open_ms": value}
-        if code in ("settled", "expired", "conflict", "unknown", "invalid_duration"):
+        if code in (
+            "settled",
+            "expired",
+            "conflict",
+            "unknown",
+            "invalid_duration",
+            "balance_overflow",
+        ):
             return code
         if code in ("invalid", "stale"):
             return "invalid_usage" if code == "invalid" else "outside_window"

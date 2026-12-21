@@ -371,3 +371,97 @@ async fn rotating_redis_matches_memory_through_refunds_replay_and_expiry() {
     }
     assert!(denied > 0);
 }
+
+// A report that fits by itself must leave room for every other held debit.
+async fn aggregate_limit(
+    store: &(impl calcugator::QuotaStore<Key> + calcugator::QuotaReporter<Key>),
+    issued_ms: u64,
+    limits: calcugator::Capabilities,
+    key: Key,
+) {
+    use calcugator::{
+        Error, Usage,
+        leases::{Outcome, Request, ReservationId, Status},
+    };
+    let peer = if key == Credits { Rotating(5) } else { Credits };
+    let request = |nonce, amounts| Request {
+        id: ReservationId { issued_ms, nonce },
+        ttl: Duration::from_secs(8),
+        amounts,
+        configs: BTreeMap::new(),
+    };
+    let other = request(1, BTreeMap::from([(key, 1)]));
+    let target = request(2, BTreeMap::from([(key, 1), (peer, 1)]));
+    for req in [&other, &target] {
+        assert!(matches!(store.reserve(req).await, Ok(Status::Open { .. })));
+    }
+    let prior = limits.max_balance - limits.max_units;
+    if prior != 0 {
+        let first = request(3, other.amounts.clone());
+        assert!(matches!(
+            store.reserve(&first).await,
+            Ok(Status::Open { .. })
+        ));
+        assert_eq!(
+            store
+                .settle_actual(&first, &BTreeMap::from([(key, prior)]))
+                .await,
+            Ok(Outcome::Settled)
+        );
+    }
+    let usage = |units| BTreeMap::from([(key, units), (peer, 0)]);
+    let snapshot = async || store.report(&[key, peer]).await.unwrap().payers;
+    let before = snapshot().await;
+    assert_eq!(
+        store.settle_actual(&target, &usage(limits.max_units)).await,
+        Err(Error::BalanceOverflow)
+    );
+    assert_eq!(snapshot().await, before);
+    assert_eq!(
+        store
+            .settle_actual(&target, &usage(limits.max_units - 1))
+            .await,
+        Ok(Outcome::Settled)
+    );
+    assert_eq!(
+        store.settle(&other, &other.amounts).await,
+        Ok(Outcome::Settled)
+    );
+    assert_eq!(
+        snapshot().await[&key].usage,
+        Usage::Balance {
+            spent: limits.max_balance,
+            held: 0,
+            capacity: CAPACITY,
+        }
+    );
+}
+
+#[tokio::test]
+async fn memory_overflow_keeps_the_lease_open() {
+    for key in [Exact, Rotating(5), Credits] {
+        aggregate_limit(
+            &calcugator::MemoryStore::default(),
+            0,
+            calcugator::Capabilities::MEMORY,
+            key,
+        )
+        .await;
+    }
+}
+
+#[cfg(feature = "redis")]
+#[tokio::test]
+#[ignore = "requires disposable CALCUGATOR_TEST_REDIS_URL"]
+async fn redis_overflow_keeps_the_lease_open() {
+    use calcugator::redis::{RedisConfig, RedisStore};
+    for key in [Rotating(5), Credits] {
+        let store = RedisStore::new(RedisConfig {
+            url: &std::env::var("CALCUGATOR_TEST_REDIS_URL").unwrap(),
+            namespace: &format!("overflow_{}", rand::random::<u128>()),
+        })
+        .unwrap();
+        let issued = store.issue(0).await.unwrap().issued_ms;
+        aggregate_limit(&store, issued, calcugator::Capabilities::REDIS, key).await;
+    }
+}

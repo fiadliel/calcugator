@@ -13,7 +13,7 @@ From the repository root, run
 cargo test -p calcugator --locked --all-features --test failures -- --ignored
 ```
 
-Expect ten passing tests. The worker test starts another copy of the test
+Expect eleven passing tests. The worker test starts another copy of the test
 binary, so you may see an extra `running 1 test` line. The parent checks
 the child's exit status.
 
@@ -35,6 +35,7 @@ cargo test -p calcugator --locked --all-features --test failures -- \
 | Shared connection lost during an outage | Two waves of 32 callers fail while Redis is offline. After restart, 32 callers share one new connection. Replaying a reservation preserves its debit and settlement releases its slot. |
 | Worker exits during dispatch | Neither destructor runs. A sweep one millisecond before expiry leaves the hold intact. A sweep at expiry releases the slot. |
 | Redis crashes and its clock falls behind | Acknowledged receipts, held units and the clock floor survive restart. A forward jump past cutoff prevents replay. A second restart after cleanup cannot reopen an old ID. |
+| Lost overage reply and settlement races | Retrying a committed overage charges once. Strict and actual reports have one winner. Expiry wins at the deadline. |
 | Lost sweep reply | The driver reconnects and drains the remaining batches. Each expired debit is charged once. Shutdown interrupts the idle delay. |
 | Redis paused during shutdown | The driver waits for its active batch to time out and reports one failed sweep. |
 | Wrong Redis key type | The driver returns the script error to its caller. |

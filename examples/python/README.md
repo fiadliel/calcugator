@@ -47,6 +47,12 @@ Keep the original request. Before its deadline, call
 admission. Continue only if the result contains `open_ms`. Retry a lost
 response with the same target. See the [heartbeat and timing rules](../../docs/reference/quota.md#renew-a-long-running-call).
 
+## Report verified overages
+
+Use `store.settle_actual(request, usage)` for a provider overrun. Repeat
+the same method and report on retry. Ordinary `store.settle` enforces
+the original maxima. See [overage settlement](../../docs/reference/overage.md).
+
 ## Check the contract
 
 In the same terminal, run the formatting, lint, type and behavioral checks.

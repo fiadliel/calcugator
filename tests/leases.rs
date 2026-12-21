@@ -345,6 +345,14 @@ fn ambiguous_reserve_then_denial_never_permits_a_new_fallback_id() {
             std::future::ready(Err(Error::Unknown))
         }
 
+        fn settle_actual(
+            &self,
+            _: &Request<Key>,
+            _: &BTreeMap<Key, u64>,
+        ) -> impl Future<Output = Result<Outcome, Error>> + Send {
+            std::future::ready(Err(Error::Unknown))
+        }
+
         fn sweep(&self, _: NonZeroUsize) -> impl Future<Output = Result<usize, Error>> + Send {
             std::future::ready(Ok(0))
         }

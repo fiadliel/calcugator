@@ -141,6 +141,16 @@ pub trait QuotaStore<K>: Send + Sync {
         usage: &BTreeMap<K, u64>,
     ) -> impl Future<Output = Result<Outcome, Error>> + Send;
 
+    /// Record verified actual usage, including overruns on positive consumable
+    /// debits. Zero debits and concurrent slots retain their original bounds.
+    /// Retry with the same method and report. Never race automatic settlement.
+    /// [`Error::BalanceOverflow`] leaves the lease open for reconciliation.
+    fn settle_actual(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> impl Future<Output = Result<Outcome, Error>> + Send;
+
     /// Process at most `limit` due holds, stale receipts or idle buckets and return the count.
     /// The caller must schedule repeated sweeps independently of workers.
     fn sweep(&self, limit: NonZeroUsize) -> impl Future<Output = Result<usize, Error>> + Send;
@@ -303,9 +313,35 @@ impl<K> Drop for Lease<K> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settlement {
+    Strict,
+    Actual,
+}
+
+impl Settlement {
+    pub(crate) fn valid<K: Bucket>(
+        self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+        limit: u64,
+    ) -> bool {
+        usage.len() == request.amounts.len()
+            && request.amounts.iter().all(|(key, &maximum)| {
+                usage.get(key).is_some_and(|&used| {
+                    used <= limit
+                        && (used <= maximum
+                            || (self == Self::Actual
+                                && maximum > 0
+                                && !matches!(key.policy(), crate::Policy::Concurrent { .. })))
+                })
+            })
+    }
+}
+
 enum Phase<K: Bucket> {
     Open(MemoryHold<K>),
-    Settled(BTreeMap<K, u64>),
+    Settled(Settlement, BTreeMap<K, u64>),
     Expired,
 }
 
@@ -473,7 +509,7 @@ impl<K: Bucket> Record<K> {
             return Err(Error::Conflict);
         }
         Ok(match self.phase {
-            Phase::Settled(_) => Status::Closed(Outcome::Settled),
+            Phase::Settled(..) => Status::Closed(Outcome::Settled),
             Phase::Open(_) if now < self.deadline => Status::Open {
                 remaining: self.deadline.saturating_sub(now),
             },
@@ -527,6 +563,14 @@ impl<K: Bucket + Send + Sync> QuotaStore<K> for MemoryStore<K> {
     ) -> Result<Outcome, Error> {
         self.settle_now(request, usage)
     }
+    async fn settle_actual(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> Result<Outcome, Error> {
+        self.submit(request, usage, Settlement::Actual)
+    }
+
     async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
         self.sweep_now(limit)
     }
@@ -580,8 +624,17 @@ impl<K: Bucket> MemoryStore<K> {
         request: &Request<K>,
         usage: &BTreeMap<K, u64>,
     ) -> Result<Outcome, Error> {
+        self.submit(request, usage, Settlement::Strict)
+    }
+
+    fn submit(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+        mode: Settlement,
+    ) -> Result<Outcome, Error> {
         let start = self.telemetry.start();
-        let result = self.commit(request, usage);
+        let result = self.commit(request, usage, mode);
         self.telemetry.attempt("settle", start);
         self.telemetry.settlement_result(result);
         if let Err(error) = result {
@@ -614,33 +667,32 @@ impl<K: Bucket> MemoryStore<K> {
         })
     }
 
-    fn commit(&self, request: &Request<K>, usage: &BTreeMap<K, u64>) -> Result<Outcome, Error> {
+    fn commit(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+        mode: Settlement,
+    ) -> Result<Outcome, Error> {
         let mut state = self.lock()?;
         let now = state.now;
         let record = state.existing(request)?;
         if let Status::Closed(outcome) = record.status(request, now)? {
-            if let Phase::Settled(original) = &record.phase
-                && original != usage
+            if let Phase::Settled(accepted, original) = &record.phase
+                && (*accepted != mode || original != usage)
             {
                 return Err(Error::Conflict);
             }
             return Ok(outcome);
         }
-        if usage.len() != request.amounts.len()
-            || request
-                .amounts
-                .iter()
-                .any(|(key, max)| usage.get(key).is_none_or(|used| used > max))
-        {
+        if !mode.valid(request, usage, crate::Capabilities::MEMORY.max_units) {
             return Err(Error::InvalidUsage);
         }
         let Phase::Open(hold) = &mut record.phase else {
             return Err(Error::Unavailable);
         };
-        let refunds = hold
-            .try_settle(|key, _| usage[key])
-            .ok_or(Error::Unavailable)?;
-        record.phase = Phase::Settled(usage.clone());
+        let actual: Vec<_> = hold.amounts.iter().map(|(key, _, _)| usage[key]).collect();
+        let refunds = hold.release(Some(&actual))?;
+        record.phase = Phase::Settled(mode, usage.clone());
         let deadline = record.deadline;
         let cutoff = record.cutoff();
         state.deadlines.remove(&(deadline, request.id));
@@ -676,8 +728,7 @@ impl<K: Bucket> MemoryStore<K> {
             }
             let record = state.records.get_mut(&id).ok_or(Error::Unavailable)?;
             if let Phase::Open(hold) = &mut record.phase {
-                hold.release(std::iter::repeat(0))
-                    .ok_or(Error::Unavailable)?;
+                hold.release(None)?;
                 record.phase = Phase::Expired;
                 expired += 1;
             }

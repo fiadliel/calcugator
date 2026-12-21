@@ -98,6 +98,8 @@ impl<K> std::error::Error for ReserveError<K> {
 pub enum Error {
     /// The allowance has been permanently closed.
     AllowanceClosed,
+    /// Settlement would exceed the backend limit for spent plus held units.
+    BalanceOverflow,
     /// A dispatch or usage report exceeded its reserved maximum.
     BudgetExceeded,
     /// A metered debit does not match its resource limit or references a missing meter.
@@ -114,7 +116,7 @@ pub enum Error {
     Backend,
     /// An existing lease has already expired or settled.
     Closed,
-    /// A replay changed the original terms or the accepted usage report.
+    /// A replay changed the terms, settlement operation or accepted usage report.
     Conflict,
     /// A renewal or settlement has no matching reservation.
     Unknown,
@@ -126,7 +128,7 @@ pub enum Error {
     InvalidBucket,
     /// The expected plan differs from the published plan.
     RevisionConflict,
-    /// Usage omitted a payer, added a payer or exceeded a reserved maximum.
+    /// Usage omitted a payer, added a payer or exceeded the settlement limits.
     InvalidUsage,
 }
 
@@ -134,6 +136,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::AllowanceClosed => "Allowance permanently closed",
+            Self::BalanceOverflow => "Quota balance exceeds storage limit",
             Self::BudgetExceeded => "Resource allowance exceeded",
             Self::InvalidMapping => "Meter and reservation limits do not match",
             Self::AlreadyDispatched => "Reservation has already dispatched work",

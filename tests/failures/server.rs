@@ -216,7 +216,7 @@ fn interrupt(caller: &mut UnixStream, backend: &Path, op: &str, point: Cut) {
             };
             let expected = match op {
                 "reserve" => "reserved",
-                "settle" => "committed",
+                "settle" | "settle_actual" => "committed",
                 "sweep" => "swept",
                 _ => panic!("unexpected operation {op}"),
             };

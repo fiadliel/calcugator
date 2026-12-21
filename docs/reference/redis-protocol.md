@@ -46,6 +46,7 @@ milliseconds. Except for `usage` and `report`, the reply is an array of a string
 | `time` | – | – | – | – | – | `time`, store Unix milliseconds |
 | `reserve` | ID | issued ms | TTL ms | rows | – | `open`, remaining milliseconds |
 | `renew` | ID | issued ms | original TTL ms | original rows | target lifetime ms | `open`, remaining milliseconds |
+| `settle_actual` | ID | issued ms | TTL ms | original rows | actual usage | `settled` |
 | `settle` | ID | issued ms | TTL ms | original rows | usage | `settled` |
 | `available` | – | – | – | default row | – | `available`, free units |
 | `report` | – | – | – | default rows | – | [Multi-payer report](#multi-payer-report) |
@@ -78,7 +79,7 @@ only the reply. It doesn't enter the receipt or change replay identity.
 | Operation | First successful change with `observe` |
 | --- | --- |
 | `reserve` | `["reserved", remaining_ms, 0]` |
-| `settle` | `["committed", refunded_payers, 0]` |
+| `settle`, `settle_actual` | `["committed", refunded_payers, 0]` |
 | `sweep` | `["swept", records_processed, expired_leases]` |
 
 Replays return the original protocol's `open`, `settled` or `expired`
@@ -115,8 +116,8 @@ The `usage` operation returns four elements in one atomic read. See
 
 ## Payer rows
 
-Reject empty payer sets in the binding before sending a reserve, renew or
-settle operation. Return `invalid_bucket`. Send a UTF-8 JSON array of
+Reject empty payer sets in the binding before reservation, renewal or
+either settlement operation. Return `invalid_bucket`. Send a UTF-8 JSON array of
 arrays, even for one payer. Use compact JSON
 without spaces or optional escapes. For Python's JSON encoder, use
 `ensure_ascii=False` and `separators=(",", ":")`. Preserve the exact bytes
@@ -175,6 +176,13 @@ binding. A retry uses identical arguments. The script updates the record
 and expiry queue atomically. Use a script revision that supports renewal
 on every caller before sending this operation.
 
+## Report an overage
+
+For [overage settlement](overage.md), use `settle_actual` and the same
+compact ordered usage array. Validate each amount as an unsigned 32-bit
+integer. The script checks payer limits. Use the same operation and report
+bytes on retry. Deploy the same script revision across the namespace first.
+
 ## Other reservation replies
 
 For denials, `index` identifies the decisive payer starting at 1. A denial
@@ -186,8 +194,9 @@ creates no receipt. Zero means no payer applies.
 | `capacity`, `depleted` | Reduce the request or obtain more quota, respectively. |
 | `revision`, `closed` | Refresh the plan or stop using the key, respectively. |
 | `settled`, `expired` | Terminal outcome. Expiry retains the maximum debit. |
+| `balance_overflow` | The report would exceed 8,589,934,590 spent plus held units on one payer. The lease remains open. |
 | `invalid` | Correct the usage report while the lease is open. |
-| `conflict` | The replay changed the payload, TTL or accepted report. |
+| `conflict` | The replay changed the payload, TTL, settlement method or accepted report. |
 | `invalid_duration` | Renewal lifetime is outside the supported range. |
 | `unknown` | Renewal or settlement has no matching receipt within the first-use window. |
 | `stale` | The ID is outside its valid time range. |

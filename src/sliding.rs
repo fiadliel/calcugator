@@ -145,14 +145,14 @@ impl<K: Ord + Clone> Windows<K> {
     }
 
     // The ledger preflights every payer under the same lock.
-    pub(super) fn release(&mut self, key: &K, at: u128, maximum: u64, refund: u64) {
+    pub(super) fn release(&mut self, key: &K, at: u128, maximum: u64, used: u64) {
         if let Some(history) = self.histories.get_mut(key)
             && let Some(counter) = history.counters.get_mut(&at)
         {
             counter.held -= maximum;
             history.held -= maximum;
-            counter.total -= refund;
-            history.total -= refund;
+            counter.total = counter.total - maximum + used;
+            history.total = history.total - maximum + used;
             if counter.total == 0 {
                 history.counters.remove(&at);
                 self.due.remove(&(at, key.clone()));

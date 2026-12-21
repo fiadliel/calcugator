@@ -27,6 +27,11 @@ def exchange(namespace: str, issued_ms: int) -> None:
             raise RuntimeError("Could not renew Rust reservation")
         if store.settle(rust, {"tenant:ø": 3, "provider": 1}) != "settled":
             raise RuntimeError("Could not settle Rust reservation")
+        # Discard the result. Rust will resolve the same report by replay.
+        extra = store.request({"tenant:ø": 1}, 30_000, issued_ms=issued_ms, nonce=43)
+        if "open_ms" not in store.reserve(extra):
+            raise RuntimeError("Could not reserve the estimated cost")
+        store.settle_actual(extra, {"tenant:ø": 2})
         python = store.request(amounts, 30_000, issued_ms=issued_ms, nonce=42)
         if "open_ms" not in store.reserve(python):
             raise RuntimeError("Could not create Python reservation")

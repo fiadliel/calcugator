@@ -11,11 +11,12 @@ Check `Capabilities::MEMORY.validate(policy)` or
 return `Error::InvalidBucket`. For generic administration, use
 `QuotaAdmin<K>::CAPABILITIES` and await `publish`. Use `QuotaClient<K>` in request
 handlers. The lower-level
-`QuotaStore<K>` protocol exposes reservation, settlement and cleanup.
+`QuotaStore<K>` protocol exposes reservation, renewal, settlement and cleanup.
 
 | Limit | Memory | Redis |
 | --- | --- | --- |
 | Capacity, refill rate and debit | `u64::MAX` | `u32::MAX` |
+| Maximum spent plus held units | `u64::MAX` | 8,589,934,590 |
 | Maximum explicit sweep batch | Caller limit | 256 |
 | Exact sliding timestamps | Yes | No |
 | Rotating slices | Up to `u32::MAX` | Up to 256 |
@@ -103,7 +104,7 @@ that same read. A concurrent reservation can change the balance immediately.
 
 For a 10-credit allowance, reserving 5 shows 0 spent, 5 held and 5 free.
 After settlement at 3, the same payer shows 3 spent, 0 held and 7 free.
-A plan downgrade can leave debits above capacity. Only free units clamp
+A plan downgrade or [overage](overage.md) can leave debits above capacity. Only free units clamp
 to zero.
 
 Automatic memory and Redis reads apply elapsed time. Manual memory reads
@@ -359,6 +360,7 @@ work. The store controls the clock.
 | `reserve` | Holds all payer maxima atomically. A denial leaves no record. A replay returns the remaining lifetime or the final outcome. |
 | `renew` | Extends an open lease to a target lifetime measured from admission. Returns the remaining time or terminal outcome. |
 | `settle` | Accepts usage for every original key, including zeroes. An invalid initial report leaves the lease open for correction. A conflicting replay fails. |
+| `settle_actual` | Records verified [overages](overage.md) on positive consumable debits. Repeat the same operation on retry. |
 | `sweep` | Processes a bounded number of due records. Expiry applies maximum usage and releases concurrency slots. |
 
 If a reply is lost, retry with the same ID and payload. A replay never

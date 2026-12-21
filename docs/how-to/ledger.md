@@ -18,6 +18,10 @@ session and its ledger operations so another coordinator can resume it.
    with any rate and concurrency limits. Settle the actual units within
    that maximum. Keep sweeping the store even if the worker exits.
 
+If a provider exceeds its estimate, use the [overage settlement rules](../reference/overage.md).
+A final total can exceed the funded amount. Record the shortfall separately
+and confirm its disposition before retiring the grant.
+
 ## Return unused credits
 
 1. Stop dispatching work and sending heartbeats. Call `admin.finalize_grant(&key).await?` in
@@ -30,7 +34,9 @@ session and its ledger operations so another coordinator can resume it.
    including when a worker loses its settlement request.
 3. On `GrantSettlement::Final { spent }` (Python state `final`), save
    the total and a stable settlement operation ID. Post the charge and
-   release the remainder in your ledger. For 3,200 spent out of 5,000,
+   release the remainder within the funded amount. If spending exceeds
+   funding, follow the [shortfall procedure](../reference/overage.md#settle-a-funded-grant).
+   For 3,200 spent out of 5,000,
    charge 3,200 and release 1,800. Verify the ledger confirms both amounts.
 4. Record the confirmation before calling `retire_allowance(&key)` or
    `store.grant("retire", name)`. If Rust returns `false` or Python returns

@@ -149,6 +149,7 @@ enum Operation {
     Renew(String, u64),
     Race(String, String),
     Settle(String, Amounts),
+    SettleActual(String, Amounts),
     Sweep(u16),
     Usage(String),
     Report(Vec<String>),
@@ -195,6 +196,7 @@ fn terminal(outcome: Outcome) -> Value {
 
 fn failure(error: Error) -> Value {
     json!(match error {
+        Error::BalanceOverflow => "balance_overflow",
         Error::AllowanceClosed => "allowance_closed",
         Error::Conflict => "conflict",
         Error::Unknown => "unknown",
@@ -342,6 +344,10 @@ impl Scenario {
                         .settle(&request(name), &self.amounts(amounts))
                         .await
                         .map_or_else(failure, terminal),
+                    Operation::SettleActual(name, amounts) => store
+                        .settle_actual(&request(name), &self.amounts(amounts))
+                        .await
+                        .map_or_else(failure, terminal),
                     Operation::Report(names) => {
                         let keys: Vec<_> = names.iter().map(|name| self.key(name)).collect();
                         store.report(&keys).await.map_or_else(failure, report_json)
@@ -421,6 +427,7 @@ fn suite() -> Suite {
     for extension in [
         include_str!("../spec/grant-finalization.json"),
         include_str!("../spec/lease-renewal.json"),
+        include_str!("../spec/overage.json"),
     ] {
         let cases: Vec<Scenario> = serde_json::from_str(extension).unwrap();
         assert!(!cases.is_empty());

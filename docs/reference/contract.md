@@ -84,6 +84,15 @@ zero on a downgrade. A closed allowance or absent grant reports `blocked`.
 Follow the [grant identity and recovery rules](quota.md#session-grants)
 before deleting a marker.
 
+## Optional overage settlement
+
+`settle_actual` accepts a complete report of verified usage. Only positive
+debits on consumable policies can exceed the reservation. Apply the
+[accounting and replay rules](overage.md) atomically. Reject a change of
+settlement operation after acceptance with `conflict`. Keep strict
+settlement as the default. Run the [overage scenarios](../../spec/overage.json)
+when claiming this extension.
+
 ## Optional grant finalization
 
 Agree on support for this extension before sharing grants. Run its
@@ -197,10 +206,11 @@ except that the longest delay wins for timed shortages.
 | Error | Meaning |
 | --- | --- |
 | `invalid_duration`, `invalid_bucket` | Unsupported lifetime or invalid payer, policy or transition |
+| `balance_overflow` | Resulting spent plus held units exceed the backend limit. The lease remains open. |
 | `invalid_usage` | Incomplete, extra or out-of-range usage |
 | `revision_conflict` | Stale or conflicting publication, or settlement configuration for an absent payer |
 | `allowance_closed` | Creation or publication refused on a blocked key |
-| `unknown`, `outside_window`, `conflict` | Missing receipt, invalid ID time or changed replay, respectively |
+| `unknown`, `outside_window`, `conflict` | Missing receipt, invalid ID time or changed terms, operation or report, respectively |
 | `unavailable` | Transport or store failure with potentially unknown outcome |
 | `backend`, `internal` | Backend protocol or internal accounting failure. Stop and investigate. |
 

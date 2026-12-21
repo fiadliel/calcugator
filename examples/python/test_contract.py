@@ -18,6 +18,7 @@ from telemetry import OpenTelemetryMetrics, Telemetry
 SUITE = json.loads((ROOT / "spec/conformance.json").read_text(encoding="utf-8"))
 GRANTS = json.loads((ROOT / "spec/grant-finalization.json").read_text(encoding="utf-8"))
 RENEWALS = json.loads((ROOT / "spec/lease-renewal.json").read_text(encoding="utf-8"))
+OVERAGES = json.loads((ROOT / "spec/overage.json").read_text(encoding="utf-8"))
 VECTOR = json.loads((ROOT / "spec/redis-reservation.json").read_text(encoding="utf-8"))
 
 
@@ -43,7 +44,9 @@ def race(store: Store, first: Request, second: Request) -> list:
 
 
 @pytest.mark.parametrize(
-    "case", SUITE["scenarios"] + GRANTS + RENEWALS, ids=lambda case: case["name"]
+    "case",
+    SUITE["scenarios"] + GRANTS + RENEWALS + OVERAGES,
+    ids=lambda case: case["name"],
 )
 def test_scenario(client: Redis, case: dict[str, Any]) -> None:
     assert SUITE["contract"] == "1.0"
@@ -83,6 +86,8 @@ def test_scenario(client: Redis, case: dict[str, Any]) -> None:
                 actual = store.renew(requests[args[0]], args[1])
             case "settle":
                 actual = store.settle(requests[args[0]], args[1])
+            case "settle_actual":
+                actual = store.settle_actual(requests[args[0]], args[1])
             case "race":
                 actual = race(store, requests[args[0]], requests[args[1]])
             case "report":

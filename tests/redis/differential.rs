@@ -133,6 +133,18 @@ async fn revisit(
         }
         if op < 52 {
             used.pop_first();
+        } else if op >= 61 {
+            for (key, units) in &mut used {
+                if *key != Slots && req.amounts[key] > 0 {
+                    *units += 3;
+                }
+            }
+            assert_eq!(
+                memory.settle_actual(&req, &used).await,
+                redis.settle_actual(&req, &used).await,
+                "{context} settle_actual {req:?} {used:?}"
+            );
+            return;
         }
         assert_eq!(
             memory.settle(&req, &used).await,

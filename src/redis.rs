@@ -7,7 +7,7 @@ pub use sweeper::SweeperConfig;
 
 use crate::{
     Bucket, BucketConfig, Capabilities, Charge, Error, GrantSettlement, Recovery, ReserveError,
-    leases::{Outcome, QuotaStore, REPLAY_WINDOW, Request, ReservationId, Status},
+    leases::{Outcome, QuotaStore, REPLAY_WINDOW, Request, ReservationId, Settlement, Status},
 };
 use redis::{Client, Script};
 use std::{
@@ -89,7 +89,7 @@ impl RedisStore {
             // Only fixed operation labels may leave the store.
             let op = match args[0] {
                 "reserve" => "reserve",
-                "settle" => "settle",
+                "settle" | "settle_actual" => "settle",
                 "renew" => "renew",
                 "sweep" => "sweep",
                 "time" => "time",
@@ -287,6 +287,34 @@ impl RedisStore {
         }
     }
 
+    async fn submit<K: RedisKey + Sync>(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+        mode: Settlement,
+    ) -> Result<Outcome, Error> {
+        let operation = match mode {
+            Settlement::Strict => "settle",
+            Settlement::Actual => "settle_actual",
+        };
+        // Invalid reports still need the store's conflict and expiry checks.
+        let mut report = String::new();
+        if mode.valid(request, usage, Capabilities::REDIS.max_units) {
+            report = serde_json::to_string(&usage.values().collect::<Vec<_>>())
+                .map_err(|_| Error::InvalidUsage)?;
+        }
+        let result = self
+            .apply(request, operation, &report)
+            .await
+            .map_err(ReserveError::into_receipt_error)
+            .and_then(|status| match status {
+                Status::Closed(result) => Ok(result),
+                Status::Open { .. } => Err(Error::Backend),
+            });
+        self.telemetry.settlement_result(result);
+        result
+    }
+
     async fn apply<K: RedisKey + Sync>(
         &self,
         req: &Request<K>,
@@ -337,6 +365,7 @@ impl RedisStore {
             "closed" => denied(Recovery::AllowanceClosed),
             "revision" => denied(Recovery::RefreshPlan),
             "invalid_duration" => Err(Error::InvalidDuration.into()),
+            "balance_overflow" => Err(Error::BalanceOverflow.into()),
             "invalid" => Err(Error::InvalidUsage.into()),
             "conflict" => Err(Error::Conflict.into()),
             "unknown" => Err(Error::Unknown.into()),
@@ -506,27 +535,17 @@ impl<K: RedisKey + Send + Sync> QuotaStore<K> for RedisStore {
         request: &Request<K>,
         usage: &BTreeMap<K, u64>,
     ) -> Result<Outcome, Error> {
-        let mut report = String::new();
-        if usage.len() == request.amounts.len()
-            && request
-                .amounts
-                .iter()
-                .all(|(k, max)| usage.get(k).is_some_and(|n| n <= max))
-        {
-            report = serde_json::to_string(&usage.values().collect::<Vec<_>>())
-                .map_err(|_| Error::InvalidUsage)?;
-        }
-        let result = self
-            .apply(request, "settle", &report)
-            .await
-            .map_err(ReserveError::into_receipt_error)
-            .and_then(|status| match status {
-                Status::Closed(result) => Ok(result),
-                Status::Open { .. } => Err(Error::Backend),
-            });
-        self.telemetry.settlement_result(result);
-        result
+        self.submit(request, usage, Settlement::Strict).await
     }
+
+    async fn settle_actual(
+        &self,
+        request: &Request<K>,
+        usage: &BTreeMap<K, u64>,
+    ) -> Result<Outcome, Error> {
+        self.submit(request, usage, Settlement::Actual).await
+    }
+
     async fn sweep(&self, limit: NonZeroUsize) -> Result<usize, Error> {
         self.sweep(limit).await
     }
@@ -588,6 +607,10 @@ mod tests {
             assert_eq!(call("settle", report).await.0, "invalid", "{report}");
             assert_eq!(call("available", "").await.1, 2);
             assert_eq!(call("reserve", "").await.0, "open");
+        }
+        for report in ["[4294967296,0,0]", "[3,0,1]", "[3,0,-1]", "[3,0.5,0]"] {
+            assert_eq!(call("settle_actual", report).await.0, "invalid", "{report}");
+            assert_eq!(call("available", "").await.1, 2);
         }
         assert!(events.try_iter().any(|e| e.name == "backend_failure"
             && e.operation == "read"

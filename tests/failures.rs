@@ -519,3 +519,59 @@ async fn sweeper_propagates_script_errors() {
         Err(Error::Backend)
     );
 }
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn lost_overage_reply_and_competing_settlements() {
+    let server = Server::new();
+    server.advance_to(START);
+    let direct = server.store();
+    let req = request(&direct, 1).await;
+    assert!(matches!(
+        direct.reserve(&req).await,
+        Ok(Status::Open { .. })
+    ));
+    let (broken, cut) = server.cut("settle_actual", Cut::After);
+    let (telemetry, _) = Telemetry::channel(16.try_into().unwrap());
+    let broken = broken.with_telemetry(telemetry);
+    let actual = amounts(8);
+    assert_eq!(
+        broken.settle_actual(&req, &actual).await,
+        Err(Error::Unavailable)
+    );
+    cut.join().unwrap();
+    assert_eq!(
+        direct.settle_actual(&req, &actual).await,
+        Ok(Outcome::Settled)
+    );
+    balances(&direct, 8, 0).await;
+
+    let req = request(&direct, 2).await;
+    assert!(matches!(
+        direct.reserve(&req).await,
+        Ok(Status::Open { .. })
+    ));
+    let strict = amounts(3);
+    let competing = server.store();
+    let race = tokio::join!(
+        direct.settle(&req, &strict),
+        competing.settle_actual(&req, &actual)
+    );
+    let spent = match race {
+        (Ok(Outcome::Settled), Err(Error::Conflict)) => 11,
+        (Err(Error::Conflict), Ok(Outcome::Settled)) => 16,
+        other => panic!("expected one winner, got {other:?}"),
+    };
+    balances(&direct, spent, 0).await;
+
+    let req = request(&direct, 3).await;
+    assert!(matches!(
+        direct.reserve(&req).await,
+        Ok(Status::Open { .. })
+    ));
+    server.advance_to(START + 1000);
+    let (expiry, late) = tokio::join!(direct.sweep(ONE), competing.settle_actual(&req, &actual));
+    assert_eq!(expiry, Ok(1));
+    assert_eq!(late, Ok(Outcome::Expired));
+    balances(&direct, spent + 5, 0).await;
+}

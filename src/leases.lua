@@ -211,19 +211,21 @@ if op == 'publish' then
 end
 local function close(r, usage)
     local payers = cjson.decode(r.payload)
-    -- Only expiry omits usage. Validate even zero-debit payers before saving.
-    if usage and #usage ~= #payers then return false end
+    -- Validate every payer before checking storage limits. Only expiry omits usage.
+    if usage then
+        if #usage ~= #payers then return false end
+        for i,p in ipairs(payers) do
+            local used = usage[i]
+            local flexible = op == 'settle_actual' and p[4] > 0 and p[5] ~= 'concurrent'
+            if type(used) ~= 'number' or used < 0 or used % 1 ~= 0
+                or used > (flexible and 4294967295 or p[4]) then return false end
+        end
+    end
     local changes = {}
     local tracks = false
     local refunds = 0
     for i,p in ipairs(payers) do
         if allowance(p) then tracks = true end
-        if usage then
-            local used = usage[i]
-            if type(used) ~= 'number' or used < 0 or used > p[4] or used % 1 ~= 0 then
-                return false
-            end
-        end
         -- Admission time, not the cached ID timestamp, determines the window.
         if p[4] > 0 and (p[5] ~= 'window' or second < boundary(p,r.opened)) then
             local b = balance(published(p) or p)
@@ -234,6 +236,8 @@ local function close(r, usage)
                 b.held = b.held - p[4]
                 if b.kind ~= 'concurrent' then b.spent = b.spent + (usage and usage[i] or p[4]) end
             end
+            -- Reserve headroom for every remaining hold, including expiry.
+            if b.spent + b.held > 8589934590 then return false,'balance_overflow' end
             if observe and usage and usage[i] < p[4] and b.kind ~= 'concurrent'
                 and (b.kind ~= 'sliding' or expiry(p,r.admitted) > now) then
                 refunds = refunds + 1
@@ -348,7 +352,10 @@ if raw then
     if now >= r.cutoff then return {'stale',0,0} end
     if r.payload ~= payload or r.ttl ~= ttl then return {'conflict',0,0} end
     if r.phase == 'settled' then
-        if op == 'settle' and report ~= r.report then return {'conflict',0,0} end
+        if (op == 'settle' or op == 'settle_actual')
+            and (op ~= (r.operation or 'settle') or report ~= r.report) then
+            return {'conflict',0,0}
+        end
         return {'settled',0,0}
     end
     if now >= r.deadline then return {'expired',0,0} end
@@ -359,10 +366,12 @@ if raw then
         redis.call('ZADD',deadlines,r.deadline,id)
     end
     if op == 'reserve' or op == 'renew' then return {'open',r.deadline-now,0} end
+    if op ~= 'settle' and op ~= 'settle_actual' then return {'invalid',0,0} end
     local ok, usage = pcall(cjson.decode,report)
     if not ok or type(usage) ~= 'table' then return {'invalid',0,0} end
     local valid,tracks,refunds = close(r,usage)
-    if not valid then return {'invalid',0,0} end
+    if not valid then return {tracks or 'invalid',0,0} end
+    if op == 'settle_actual' then r.operation = op end
     r.phase = 'settled'
     r.report = report
     redis.call('HSET',records,id,cjson.encode(r))

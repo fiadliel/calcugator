@@ -128,6 +128,7 @@ impl Telemetry {
         use crate::leases::Outcome;
         let reason = match result {
             Ok(Outcome::Expired) => "expired",
+            Err(Error::BalanceOverflow) => "balance_overflow",
             Err(Error::InvalidUsage) => "invalid_usage",
             Err(Error::Conflict) => "conflict",
             Err(Error::OutsideWindow) => "outside_window",

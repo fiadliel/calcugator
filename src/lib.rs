@@ -237,6 +237,8 @@ pub use leases::{Lease, MemoryStore, QuotaStore};
 pub struct Capabilities {
     /// Largest supported unit count.
     pub max_units: u64,
+    /// Largest supported sum of spent and held units per payer.
+    pub max_balance: u64,
     /// Maximum records processed by one explicit sweep.
     pub max_sweep: usize,
     /// Whether individual sliding timestamps are supported.
@@ -251,6 +253,7 @@ impl Capabilities {
     /// In-process backend limits.
     pub const MEMORY: Self = Self {
         max_units: u64::MAX,
+        max_balance: u64::MAX,
         max_sweep: usize::MAX,
         exact_sliding: true,
         max_slices: u32::MAX,
@@ -260,6 +263,7 @@ impl Capabilities {
     /// Redis limits. The slice cap bounds Lua work per payer.
     pub const REDIS: Self = Self {
         max_units: u32::MAX as u64,
+        max_balance: 2 * u32::MAX as u64,
         max_sweep: 256,
         exact_sliding: false,
         max_slices: 256,
@@ -942,44 +946,60 @@ impl<K: Bucket> MemoryHold<K> {
     fn try_settle(&mut self, usage: impl Fn(&K, u64) -> u64) -> Option<usize> {
         // Evaluate application code outside the lock. A panic or invalid usage
         // leaves the original reservation intact for conservative Drop.
-        let refunds: Vec<_> = self
+        let actual: Vec<_> = self
             .amounts
             .iter()
-            .map(|&(ref key, amount, _)| amount.checked_sub(usage(key, amount)))
+            .map(|&(ref key, amount, _)| {
+                let used = usage(key, amount);
+                (used <= amount).then_some(used)
+            })
             .collect::<Option<_>>()?;
-        self.release(refunds.into_iter())
+        self.release(Some(&actual)).ok()
     }
 
-    fn release(&mut self, refunds: impl Iterator<Item = u64>) -> Option<usize> {
-        let mut ledger = self.store.0.lock().ok()?;
-        let now = ledger.now.as_secs();
+    // Only positive debits are in this hold. Expiry charges all of them in full.
+    fn release(&mut self, actual: Option<&[u64]>) -> Result<usize, Error> {
+        let mut ledger = self.store.0.lock().map_err(|_| Error::Unavailable)?;
+        let clock = ledger.now;
+        let now = clock.as_secs();
         let mut refunded = 0;
         let mut credits = Vec::new();
         let mut updates = Vec::with_capacity(self.amounts.len());
-        for (&(ref key, amount, policy), refund) in self.amounts.iter().zip(refunds) {
+        for (i, &(ref key, amount, policy)) in self.amounts.iter().enumerate() {
+            let used = actual.map_or(amount, |units| units[i]);
             if let Some(at) = policy.sliding_expiry(self.admitted) {
-                if at > ledger.now.as_nanos() {
+                if at > clock.as_nanos() {
                     if !ledger.windows.can_release(key, at, amount) {
-                        return None;
+                        return Err(Error::Unavailable);
                     }
-                    refunded += usize::from(refund > 0);
-                    credits.push((key, at, amount, refund));
+                    // Every slice fits if the total across all live slices fits.
+                    if used > amount {
+                        ledger
+                            .windows
+                            .used(key, clock)
+                            .checked_add(used - amount)
+                            .ok_or(Error::BalanceOverflow)?;
+                    }
+                    refunded += usize::from(used < amount);
+                    credits.push((key, at, amount, used));
                 }
                 continue;
             }
             if policy.rolled_over(self.admitted.as_secs(), now) {
                 continue;
             }
-            let refund = if matches!(policy, Policy::Concurrent { .. }) {
-                amount
+            let charge = if matches!(policy, Policy::Concurrent { .. }) {
+                0
             } else {
-                refunded += usize::from(refund > 0);
-                refund
+                refunded += usize::from(used < amount);
+                used
             };
             let policy = ledger.policy(key, policy);
             let b = ledger.balance(key, policy);
-            let held = b.held.checked_sub(amount)?;
-            let spent = b.spent.checked_add(amount.checked_sub(refund)?)?;
+            let held = b.held.checked_sub(amount).ok_or(Error::Unavailable)?;
+            let spent = b.spent.checked_add(charge).ok_or(Error::BalanceOverflow)?;
+            // Other leases must still be able to expire at their maxima.
+            spent.checked_add(held).ok_or(Error::BalanceOverflow)?;
             updates.push((
                 key,
                 policy,
@@ -990,8 +1010,8 @@ impl<K: Bucket> MemoryHold<K> {
                 },
             ));
         }
-        for (key, at, amount, refund) in credits {
-            ledger.windows.release(key, at, amount, refund);
+        for (key, at, amount, used) in credits {
+            ledger.windows.release(key, at, amount, used);
         }
         for (key, policy, b) in updates {
             ledger.save(key, policy, b);
@@ -1005,14 +1025,14 @@ impl<K: Bucket> MemoryHold<K> {
         }
         drop(ledger);
         self.amounts.clear();
-        Some(refunded)
+        Ok(refunded)
     }
 }
 
 impl<K: Bucket> Drop for MemoryHold<K> {
     fn drop(&mut self) {
         if !self.amounts.is_empty() {
-            let _ = self.release(std::iter::repeat(0));
+            let _ = self.release(None);
         }
     }
 }

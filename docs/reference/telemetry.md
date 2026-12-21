@@ -89,12 +89,12 @@ reservation IDs, namespaces, URLs, payloads and exception text.
 | `refunded` | Number of payers with a positive refund on that settlement. Excludes slot release and debits whose window already ended. |
 | `expired` | Number of leases processed at maximum usage after expiry. Merely reading an expired receipt doesn't count. |
 | `cleanup` | Number of records processed by a sweep, including expired leases. Sum counts for throughput. |
-| `settlement_rejected` | One settlement attempt with reason `expired`, `invalid_usage`, `unknown`, `conflict` or `outside_window`. |
+| `settlement_rejected` | One settlement attempt with reason `expired`, `balance_overflow`, `invalid_usage`, `unknown`, `conflict` or `outside_window`. |
 | `backend_failure` | One failed backend call with reason `unavailable` or `backend`. A transport failure can leave the outcome unknown. |
 | `settlement_unconfirmed` | The Rust Redis client finished background delivery without confirmation. Earlier attempts can also have failure events. |
 
 The portable attempt operations are `reserve`, `renew`, `settle` and explicit
-`sweep`. Redis also measures `time`, `read` and `admin` script calls.
+`sweep`. Both settlement operations use the `settle` label. Redis also measures `time`, `read` and `admin` script calls.
 The local memory client emits cleanup counts when it reclaims expired
 holds during other calls. Argument validation before a store call and
 cancelled futures can produce no attempt. A sweep can process several

@@ -82,7 +82,7 @@ same scenarios through redis-py and replay reservations between languages.
 | `reserve` | Request name | `{"open_ms":5000}` for 5 seconds remaining, a terminal outcome, a denial object or an error code |
 | `race` | Two request names | Start both together, wait for both, then place the open result first. Either worker can win. |
 | `renew` | Request name and target lifetime in milliseconds | Remaining time as for `reserve`, terminal outcome or error code |
-| `settle` | Request name and final payer amounts | Outcome or error code |
+| `settle`, `settle_actual` | Request name and final payer amounts | Outcome or error code |
 | `sweep` | Positive batch limit | Check that the processed count is between zero and the limit. Return `swept`. Internal cleanup counts can differ. |
 | `report` | Array of payer names | [Live report](../reference/contract.md#live-reports) or `invalid_bucket` |
 | `usage` | Payer name | Snapshot with `free` or `blocked` |
@@ -90,9 +90,10 @@ same scenarios through redis-py and replay reservations between languages.
 | `finalize` | Grant name | [Grant settlement](../reference/contract.md#optional-grant-finalization) or error code |
 | `create`, `close`, `retire` | Payer name | `active`, `closed`, `pending`, `retired` or error code |
 
-Append the [grant finalization](../../spec/grant-finalization.json) and
-[renewal](../../spec/lease-renewal.json) scenarios for extensions you
-support. Use the same epoch. Both repository runners test both extensions.
+Append the [grant finalization](../../spec/grant-finalization.json),
+[renewal](../../spec/lease-renewal.json) and [overage](../../spec/overage.json)
+scenarios for extensions you support. Use the same epoch. Both repository
+runners test all three extensions.
 
 Use [semantic result codes](../reference/contract.md#result-codes).
 A denial object contains `denied` and `payer`, plus `seconds` only for
