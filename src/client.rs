@@ -1,6 +1,7 @@
+use crate::memory::{Buckets, MemoryHold};
 use crate::{
-    Bucket, BucketConfig, Buckets, Capabilities, Charge, Error, GrantSettlement, Lease, MemoryHold,
-    QuotaAdmin, Reservation, ReserveError,
+    Bucket, BucketConfig, Capabilities, Charge, Error, GrantSettlement, Lease, QuotaAdmin,
+    Reservation, ReserveError,
     leases::{LeaseControl, Renewal},
 };
 use std::{

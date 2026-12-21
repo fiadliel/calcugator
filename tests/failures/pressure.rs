@@ -23,6 +23,7 @@ async fn repeated_reconnect_and_settlement_drain() {
     let mut offline = Vec::new();
     let mut cold = Vec::new();
     let mut warm = Vec::new();
+    let mut deliveries = Vec::new();
     store.issue(0).await.unwrap();
     for cycle in 1..=3 {
         let client = client(store.clone());
@@ -83,9 +84,13 @@ async fn repeated_reconnect_and_settlement_drain() {
             .arg(200)
             .query::<()>(&mut admin)
             .unwrap();
+        assert_eq!(client.settlement_stats().unwrap().pending, 0);
         let start = Instant::now();
         drop(holds);
         let queued = start.elapsed();
+        let stats = client.settlement_stats().unwrap();
+        assert_eq!(stats.pending, BURST);
+        assert!(stats.oldest_pending.is_some());
         let mut drain = std::pin::pin!(client.shutdown());
         assert!(futures::poll!(&mut drain).is_pending());
         assert!(matches!(
@@ -98,18 +103,44 @@ async fn repeated_reconnect_and_settlement_drain() {
             start.elapsed()
         );
         balances(&store, cycle * burst, 0).await;
-        let mut settled = 0;
-        for event in rx.try_iter() {
-            match event.name {
-                "settled" => settled += event.count,
-                "settlement_unconfirmed" | "settlement_rejected" => panic!("{event:?}"),
-                _ => {}
-            }
-        }
-        assert_eq!(settled, BURST);
+        let stats = client.settlement_stats().unwrap();
+        assert_eq!(stats.oldest_pending, None);
+        assert_eq!(
+            (stats.pending, stats.confirmed, stats.unconfirmed),
+            (0, burst, 0)
+        );
+        check_delivery_events(cycle, &rx, &mut deliveries);
         assert_eq!(events.dropped(), 0);
     }
+    assert_eq!(deliveries.len(), 3 * BURST);
+    latency("delivery including pause", &mut deliveries);
     latency("offline failures", &mut offline);
     latency("first wave admissions", &mut cold);
     latency("warm admissions", &mut warm);
+}
+
+fn check_delivery_events(
+    cycle: u64,
+    rx: &std::sync::mpsc::Receiver<calcugator::telemetry::Event>,
+    deliveries: &mut Vec<Duration>,
+) {
+    let mut reconnects = 0;
+    let mut settled = 0;
+    for event in rx.try_iter() {
+        match event.name {
+            "settled" => settled += event.count,
+            "settlement_confirmed" => deliveries.push(event.elapsed.unwrap()),
+            "attempt" if event.operation == "reconnect" && event.reason.is_none() => {
+                reconnects += 1;
+                println!(
+                    "cycle {cycle}: shared reconnect {:?}",
+                    event.elapsed.unwrap()
+                );
+            }
+            "settlement_unconfirmed" | "settlement_rejected" => panic!("{event:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(reconnects, 1);
+    assert_eq!(settled, BURST);
 }

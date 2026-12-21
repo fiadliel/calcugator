@@ -3,7 +3,8 @@
 
 use crate::Error;
 use crate::ReserveError;
-use crate::{Bucket, BucketConfig, Buckets, GrantSettlement, MemoryHold};
+use crate::memory::{Buckets, MemoryHold};
+use crate::{Bucket, BucketConfig, GrantSettlement};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -852,12 +853,7 @@ impl<K: Bucket> MemoryStore<K> {
                                 create_before_ms, ..
                             } = key.policy()
                             {
-                                state
-                                    .buckets
-                                    .0
-                                    .lock()
-                                    .map_err(|_| Error::Unavailable)?
-                                    .last_receipt(key, create_before_ms);
+                                state.buckets.last_receipt(key, create_before_ms)?;
                             }
                         }
                     }
@@ -868,14 +864,9 @@ impl<K: Bucket> MemoryStore<K> {
             count += 1;
         }
         if count < limit.get() {
-            count += state
-                .buckets
-                .0
-                .lock()
-                .map_err(|_| Error::Unavailable)?
-                .sweep_grants(limit.get() - count, |key| {
-                    state.references.contains_key(key)
-                });
+            count += state.buckets.sweep_grants(limit.get() - count, |key| {
+                state.references.contains_key(key)
+            })?;
         }
         self.telemetry.cleanup(count, expired);
         Ok(count)

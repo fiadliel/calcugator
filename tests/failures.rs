@@ -210,6 +210,12 @@ async fn outage_exhausts_retries_then_expiry_recovers_slots() {
         tokio::time::timeout(Duration::from_secs(8), client.shutdown())
             .await
             .unwrap();
+        let stats = client.settlement_stats().unwrap();
+        assert_eq!(
+            (stats.pending, stats.confirmed, stats.unconfirmed),
+            (0, 0, 1)
+        );
+        assert_eq!(stats.oldest_pending, None);
         if capacity == 1 {
             assert!(telemetry.dropped() > before_outage);
         } else {
@@ -663,3 +669,60 @@ async fn renewal_honors_the_remote_clock_and_terminal_outcomes() {
 
 #[path = "failures/pressure.rs"]
 mod pressure;
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn two_sweepers_share_deadlines_and_cleanup_without_double_charging() {
+    let server = Server::new();
+    server.advance_to(START);
+    let first = server.store();
+    let second = server.store();
+    let empty = first.sweep_backlog().await.unwrap();
+    assert_eq!(empty.as_of_ms, START);
+    assert_eq!((empty.expired_leases, empty.cleanup_due), (0, 0));
+    assert_eq!(
+        (empty.oldest_lease_lag, empty.oldest_cleanup_lag),
+        (None, None)
+    );
+
+    let paid = request(&first, 1).await;
+    assert!(matches!(
+        first.reserve(&paid).await,
+        Ok(Status::Open { .. })
+    ));
+    assert_eq!(first.settle(&paid, &amounts(2)).await, Ok(Outcome::Settled));
+    server.advance_to(START + 59_000);
+    for nonce in 2..=4 {
+        let req = request(&first, nonce).await;
+        assert!(matches!(first.reserve(&req).await, Ok(Status::Open { .. })));
+    }
+    let future = second.sweep_backlog().await.unwrap();
+    assert_eq!((future.expired_leases, future.cleanup_due), (0, 0));
+
+    server.advance_to(START + 60_000);
+    let due = first.sweep_backlog().await.unwrap();
+    assert_eq!((due.expired_leases, due.cleanup_due), (3, 1));
+    assert_eq!(due.oldest_lease_lag, Some(Duration::ZERO));
+    assert_eq!(due.oldest_cleanup_lag, Some(Duration::ZERO));
+    assert_eq!(second.sweep_backlog().await.unwrap(), due);
+    balances(&first, 2, 3).await;
+
+    server.advance_to(START + 60_250);
+    let (a, b) = tokio::join!(first.sweep(ONE), second.sweep(ONE));
+    assert_eq!((a, b), (Ok(1), Ok(1)));
+    let partial = first.sweep_backlog().await.unwrap();
+    assert_eq!((partial.expired_leases, partial.cleanup_due), (1, 1));
+    assert_eq!(partial.oldest_lease_lag, Some(Duration::from_millis(250)));
+    assert_eq!(partial.oldest_cleanup_lag, Some(Duration::from_millis(250)));
+    balances(&second, 12, 1).await;
+
+    let (a, b) = tokio::join!(first.sweep(ONE), second.sweep(ONE));
+    assert_eq!((a, b), (Ok(1), Ok(1)));
+    let drained = second.sweep_backlog().await.unwrap();
+    assert_eq!((drained.expired_leases, drained.cleanup_due), (0, 0));
+    assert_eq!(
+        (drained.oldest_lease_lag, drained.oldest_cleanup_lag),
+        (None, None)
+    );
+    balances(&first, 17, 0).await;
+}

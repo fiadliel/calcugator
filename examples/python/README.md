@@ -40,6 +40,14 @@ and releases the slot. The call `store.report(["tenant", "provider"])`
 reads both payers at one instant. Use `report["as_of_ms"]` for the store
 timestamp and `report["payers"]` for the [live rows](../../docs/reference/contract.md#live-reports).
 
+## Monitor Redis cleanup
+
+Call `store.sweep_backlog()` to read `expired_leases` and `cleanup_due`
+at `as_of_ms`. The fields `oldest_lease_lag_ms` and `oldest_cleanup_lag_ms`
+are `None` when no entries of that kind are due. This call leaves due
+work in place. Schedule `store.sweep(256)` independently or share a
+[Rust sweeper](../../docs/how-to/sweep.md) in the same namespace.
+
 ## Renew a lease
 
 Keep the original request. Before its deadline, call

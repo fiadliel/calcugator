@@ -548,6 +548,12 @@ receipt counts (`refs`) share the
 slot so a global bucket can participate in every atomic reservation.
 Use the same script revision across clients sharing a namespace.
 
+One primary executes all scripts for a namespace, including JSON encoding
+and decoding. Adding shards cannot increase throughput for a single hot
+namespace. To spread load across primaries, give independent groups of
+payers separate namespaces. Keep payers that share a budget or need to
+reserve together in the same namespace.
+
 The client connects directly to one writable primary. Cluster routing
 and failover are outside this experiment. Keep these keys exclusively
 owned by the script. Use sufficient memory and a no-eviction deployment.
@@ -567,13 +573,17 @@ awaits one call at a time.
 | `SweeperConfig` field | Default | Meaning |
 | --- | --- | --- |
 | `batch_size` | 256 | Positive record limit per script call. Redis caps larger values at 256. |
-| `interval` | 1 second | Delay after an empty or partial batch. |
+| `interval` | 1 second | Nominal delay after an empty or partial batch. |
+| `jitter` | `true` | Randomize idle and retry delays. Set to `false` for fixed timing. |
 | `timeout` | 2 seconds | Time allowed per call, including connection setup. |
 
 Both durations accept 1 through 4,294,967,295 whole milliseconds.
-Transport failures and timeouts trigger a 100 ms delay that doubles up to
-5 seconds. A successful call resets the delay. Other errors stop the
-driver. Check [sweep telemetry](telemetry.md#event-fields) for failures.
+With jitter enabled, each idle delay is 80% to 120% of the interval
+in whole percentage steps. The default range is 800 to 1,200 ms.
+Transport failures and timeouts start a nominal 100 ms delay that doubles
+to a maximum of 5 seconds. Retries use the same jitter range except at
+the cap, where they wait 4 to 5 seconds. A successful call resets the
+backoff. Other errors stop the driver. Check [sweep telemetry](telemetry.md#event-fields) for failures.
 A timeout can hide a committed batch. The next call processes remaining
 work without repeating charges.
 
@@ -586,6 +596,15 @@ and idle buckets. Each sweep processes due leases first, then spends the
 remaining batch capacity on cleanup. A daily reset can queue many buckets
 at once without delaying the release of expired slots. If a sweep fills
 its batch, schedule another promptly so cleanup can catch up.
+
+`RedisStore::sweep_backlog()` reports work due at `as_of_ms` in one
+namespace. It counts deadlines at or before that time in `expired_leases`
+and due maintenance entries in `cleanup_due`. The two oldest lag fields
+are optional durations. A deadline reached exactly now has zero lag.
+An empty queue of due work has no lag value. Future deadlines and
+receipts still inside the replay window don't count. This separate
+read updates the namespace clock and leaves accounting unchanged.
+See [deployment and monitoring](../how-to/sweep.md#choose-where-to-run-cleanup).
 
 After the last hold on a token bucket closes, Redis schedules cleanup at
 full refill. A new hold cancels that entry. Redis can discard a fixed

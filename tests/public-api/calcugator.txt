@@ -137,6 +137,7 @@ pub async fn calcugator::redis::RedisClient<K>::reserve<const N: usize>(&self, a
 pub async fn calcugator::redis::RedisClient<K>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>
 pub async fn calcugator::redis::RedisClient<K>::reserve_one(&self, K, u64) -> core::result::Result<calcugator::Reservation<K, 1>, calcugator::ReserveError<K>>
 pub async fn calcugator::redis::RedisClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
+pub fn calcugator::redis::RedisClient<K>::settlement_stats(&self) -> core::option::Option<calcugator::redis::SettlementStats>
 pub async fn calcugator::redis::RedisClient<K>::shutdown(&self)
 pub async fn calcugator::redis::RedisClient<K>::usage(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::redis::RedisClient<K>
@@ -172,6 +173,7 @@ pub async fn calcugator::redis::RedisStore::usage<K: calcugator::redis::RedisKey
 pub fn calcugator::redis::RedisStore::with_telemetry(self, calcugator::telemetry::Telemetry) -> Self
 impl calcugator::redis::RedisStore
 pub async fn calcugator::redis::RedisStore::run_sweeper(&self, calcugator::redis::SweeperConfig, impl core::future::future::Future<Output = ()>) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::sweep_backlog(&self) -> core::result::Result<calcugator::redis::SweepBacklog, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::redis::RedisStore
 pub const calcugator::redis::RedisStore::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::redis::RedisStore::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
@@ -188,6 +190,22 @@ pub async fn calcugator::redis::RedisStore::reserve(&self, &calcugator::leases::
 pub async fn calcugator::redis::RedisStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
 pub async fn calcugator::redis::RedisStore::settle_actual(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
 pub async fn calcugator::redis::RedisStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+#[non_exhaustive] pub struct calcugator::redis::SettlementStats
+pub calcugator::redis::SettlementStats::confirmed: u64
+pub calcugator::redis::SettlementStats::oldest_pending: core::option::Option<core::time::Duration>
+pub calcugator::redis::SettlementStats::pending: usize
+pub calcugator::redis::SettlementStats::unconfirmed: u64
+impl core::clone::Clone for calcugator::redis::SettlementStats
+pub fn calcugator::redis::SettlementStats::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::redis::SettlementStats
+impl core::cmp::PartialEq for calcugator::redis::SettlementStats
+pub fn calcugator::redis::SettlementStats::eq(&self, &Self) -> bool
+impl core::default::Default for calcugator::redis::SettlementStats
+pub fn calcugator::redis::SettlementStats::default() -> Self
+impl core::fmt::Debug for calcugator::redis::SettlementStats
+pub fn calcugator::redis::SettlementStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::redis::SettlementStats
+impl core::marker::StructuralPartialEq for calcugator::redis::SettlementStats
 pub struct calcugator::redis::SettlementTiming
 pub calcugator::redis::SettlementTiming::attempt: core::time::Duration
 pub calcugator::redis::SettlementTiming::total: core::time::Duration
@@ -198,9 +216,25 @@ pub fn calcugator::redis::SettlementTiming::default() -> Self
 impl core::fmt::Debug for calcugator::redis::SettlementTiming
 pub fn calcugator::redis::SettlementTiming::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for calcugator::redis::SettlementTiming
+#[non_exhaustive] pub struct calcugator::redis::SweepBacklog
+pub calcugator::redis::SweepBacklog::as_of_ms: u64
+pub calcugator::redis::SweepBacklog::cleanup_due: u64
+pub calcugator::redis::SweepBacklog::expired_leases: u64
+pub calcugator::redis::SweepBacklog::oldest_cleanup_lag: core::option::Option<core::time::Duration>
+pub calcugator::redis::SweepBacklog::oldest_lease_lag: core::option::Option<core::time::Duration>
+impl core::clone::Clone for calcugator::redis::SweepBacklog
+pub fn calcugator::redis::SweepBacklog::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::redis::SweepBacklog
+impl core::cmp::PartialEq for calcugator::redis::SweepBacklog
+pub fn calcugator::redis::SweepBacklog::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::redis::SweepBacklog
+pub fn calcugator::redis::SweepBacklog::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::redis::SweepBacklog
+impl core::marker::StructuralPartialEq for calcugator::redis::SweepBacklog
 pub struct calcugator::redis::SweeperConfig
 pub calcugator::redis::SweeperConfig::batch_size: core::num::nonzero::NonZeroUsize
 pub calcugator::redis::SweeperConfig::interval: core::time::Duration
+pub calcugator::redis::SweeperConfig::jitter: bool
 pub calcugator::redis::SweeperConfig::timeout: core::time::Duration
 impl core::clone::Clone for calcugator::redis::SweeperConfig
 pub fn calcugator::redis::SweeperConfig::clone(&self) -> Self
@@ -230,6 +264,25 @@ impl core::fmt::Debug for calcugator::telemetry::Event
 pub fn calcugator::telemetry::Event::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for calcugator::telemetry::Event
 impl core::marker::StructuralPartialEq for calcugator::telemetry::Event
+#[non_exhaustive] pub struct calcugator::telemetry::ShadowStats
+pub calcugator::telemetry::ShadowStats::admitted: u64
+pub calcugator::telemetry::ShadowStats::allowed: u64
+pub calcugator::telemetry::ShadowStats::capacity: usize
+pub calcugator::telemetry::ShadowStats::denied: u64
+pub calcugator::telemetry::ShadowStats::failed: u64
+pub calcugator::telemetry::ShadowStats::last_queue_wait: core::option::Option<core::time::Duration>
+pub calcugator::telemetry::ShadowStats::occupied: usize
+pub calcugator::telemetry::ShadowStats::skipped: u64
+pub calcugator::telemetry::ShadowStats::worker_closed: bool
+impl core::clone::Clone for calcugator::telemetry::ShadowStats
+pub fn calcugator::telemetry::ShadowStats::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::telemetry::ShadowStats
+impl core::cmp::PartialEq for calcugator::telemetry::ShadowStats
+pub fn calcugator::telemetry::ShadowStats::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::telemetry::ShadowStats
+pub fn calcugator::telemetry::ShadowStats::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::telemetry::ShadowStats
+impl core::marker::StructuralPartialEq for calcugator::telemetry::ShadowStats
 pub struct calcugator::telemetry::Telemetry(_)
 impl calcugator::telemetry::Telemetry
 pub fn calcugator::telemetry::Telemetry::channel(core::num::nonzero::NonZeroUsize) -> (Self, std::sync::mpsc::Receiver<calcugator::telemetry::Event>)
@@ -574,6 +627,7 @@ pub fn calcugator::Reservation<K, N>::drop(&mut self)
 pub struct calcugator::ShadowClient<C, S: calcugator::Bucket, F>
 impl<C, S: calcugator::Bucket, F> calcugator::ShadowClient<C, S, F>
 pub fn calcugator::ShadowClient<C, S, F>::new<K: calcugator::Bucket>(alloc::rcs::arc::Arc<C>, calcugator::MemoryClient<S>, F, core::num::nonzero::NonZeroUsize, calcugator::telemetry::Telemetry) -> core::io::error::Result<Self> where C: calcugator::QuotaClient<K>, F: core::ops::function::Fn(&K, core::option::Option<calcugator::BucketConfig>) -> (S, core::option::Option<calcugator::BucketConfig>) + core::marker::Send + core::marker::Sync + 'static
+pub fn calcugator::ShadowClient<C, S, F>::stats(&self) -> calcugator::telemetry::ShadowStats
 impl<K, C, S, F> calcugator::QuotaClient<K> for calcugator::ShadowClient<C, S, F> where K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static, C: calcugator::QuotaClient<K>, S: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static, F: core::ops::function::Fn(&K, core::option::Option<calcugator::BucketConfig>) -> (S, core::option::Option<calcugator::BucketConfig>) + core::marker::Send + core::marker::Sync + 'static
 pub fn calcugator::ShadowClient<C, S, F>::reserve<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N]) -> impl core::future::future::Future<Output = core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>> + core::marker::Send
 pub async fn calcugator::ShadowClient<C, S, F>::reserve_configured<const N: usize>(&self, alloc::collections::btree::map::BTreeMap<K, u64>, [u64; N], alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> core::result::Result<calcugator::Reservation<K, N>, calcugator::ReserveError<K>>

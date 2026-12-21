@@ -1,4 +1,5 @@
 //! Replay admitted traffic on a dedicated thread, in queue order.
+use crate::telemetry::ShadowStats;
 use crate::{
     Bucket, BucketConfig, MemoryClient, QuotaClient, Reservation, ReserveError, Telemetry,
 };
@@ -7,9 +8,12 @@ use std::{
     io,
     num::NonZeroUsize,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     runtime::{Builder, Runtime},
@@ -17,6 +21,23 @@ use tokio::{
 };
 
 type Job = Box<dyn FnOnce(&Runtime) + Send>;
+
+#[derive(Default)]
+struct Counters {
+    admitted: AtomicU64,
+    allowed: AtomicU64,
+    denied: AtomicU64,
+    skipped: AtomicU64,
+    failed: AtomicU64,
+    wait_ns: AtomicU64,
+}
+
+impl Counters {
+    fn failure(&self, events: &Telemetry, reason: &'static str) {
+        self.failed.fetch_add(1, Relaxed);
+        events.shadow("shadow_failed", "reserve", Some(reason));
+    }
+}
 
 /// Observe a candidate policy for traffic admitted by a live client.
 ///
@@ -26,6 +47,8 @@ type Job = Box<dyn FnOnce(&Runtime) + Send>;
 /// operations and reports.
 pub struct ShadowClient<C, S: Bucket, F> {
     live: Arc<C>,
+    counters: Arc<Counters>,
+    capacity: usize,
     candidate: Arc<MemoryClient<S>>,
     map: Arc<F>,
     queue: Queue,
@@ -33,6 +56,28 @@ pub struct ShadowClient<C, S: Bucket, F> {
 }
 
 impl<C, S: Bucket, F> ShadowClient<C, S, F> {
+    /// Read coverage and queue occupancy without waiting for the worker.
+    /// After drain, coverage is (allowed + denied) divided by admitted.
+    #[must_use]
+    pub fn stats(&self) -> ShadowStats {
+        let counters = &self.counters;
+        ShadowStats {
+            allowed: counters.allowed.load(Relaxed),
+            denied: counters.denied.load(Relaxed),
+            failed: counters.failed.load(Relaxed),
+            skipped: counters.skipped.load(Relaxed),
+            admitted: counters.admitted.load(Relaxed),
+            capacity: self.capacity,
+            occupied: self.capacity - self.queue.slots.available_permits(),
+            last_queue_wait: counters
+                .wait_ns
+                .load(Relaxed)
+                .checked_sub(1)
+                .map(Duration::from_nanos),
+            worker_closed: self.queue.sender.is_closed(),
+        }
+    }
+
     /// Move an independent, real-time memory client into the experiment.
     /// Map each live key and optional expected plan to a unique candidate
     /// key and optional expected plan. Publish candidate plans before moving
@@ -79,6 +124,8 @@ impl<C, S: Bucket, F> ShadowClient<C, S, F> {
             })?;
         Ok(Self {
             live,
+            counters: Arc::default(),
+            capacity: queue_entries.get(),
             candidate: Arc::new(candidate),
             map: Arc::new(map),
             queue,
@@ -199,7 +246,9 @@ where
             .live
             .reserve_configured(amounts, limits, configs)
             .await?;
+        self.counters.admitted.fetch_add(1, Relaxed);
         if live.shadow.is_some() {
+            self.counters.skipped.fetch_add(1, Relaxed);
             self.events
                 .shadow("shadow_skipped", "reserve", Some("already_sampled"));
             return Ok(live);
@@ -207,6 +256,7 @@ where
         let Some((configs, (open, finish))) =
             plans.and_then(|plans| self.queue.pair().map(|pair| (plans, pair)))
         else {
+            self.counters.skipped.fetch_add(1, Relaxed);
             self.events
                 .shadow("shadow_skipped", "reserve", Some(self.queue.failure()));
             return Ok(live);
@@ -220,7 +270,12 @@ where
         let candidate = self.candidate.clone();
         let map = self.map.clone();
         let events = self.events.clone();
+        let counters = self.counters.clone();
+        let queued = Instant::now();
         let job: Job = Box::new(move |rt| {
+            // Reserve zero for a worker that hasn't started an admission yet.
+            let ns = u64::try_from(queued.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            counters.wait_ns.store(ns.saturating_add(1), Relaxed);
             let mut debits = BTreeMap::new();
             let mut plans = BTreeMap::new();
             for (key, amount) in amounts {
@@ -228,14 +283,14 @@ where
                 // No candidate state has changed. Discard the whole mapping on unwind.
                 let Ok((payer, plan)) = catch_unwind(AssertUnwindSafe(|| map(&key, expected)))
                 else {
-                    events.shadow("shadow_failed", "reserve", Some("mapper_panic"));
+                    counters.failure(&events, "mapper_panic");
                     return;
                 };
                 if let Some(plan) = plan {
                     plans.insert(payer.clone(), plan);
                 }
                 if debits.insert(payer, amount).is_some() {
-                    events.shadow("shadow_failed", "reserve", Some("duplicate_payer"));
+                    counters.failure(&events, "duplicate_payer");
                     return;
                 }
             }
@@ -243,15 +298,20 @@ where
             match result {
                 Ok(reservation) => {
                     *target.lock().unwrap() = Some(reservation);
+                    counters.allowed.fetch_add(1, Relaxed);
                     events.shadow("shadow_allowed", "reserve", None);
                 }
-                Err(ReserveError::Denied { .. }) => events.denial(&result, "shadow_denied"),
+                Err(ReserveError::Denied { .. }) => {
+                    counters.denied.fetch_add(1, Relaxed);
+                    events.denial(&result, "shadow_denied");
+                }
                 Err(ReserveError::Failed(_)) => {
-                    events.shadow("shadow_failed", "reserve", Some("candidate_error"));
+                    counters.failure(&events, "candidate_error");
                 }
             }
         });
         if !self.queue.submit(open, job, &self.events, "reserve") {
+            self.counters.skipped.fetch_add(1, Relaxed);
             return Ok(live);
         }
         let events = self.events.clone();

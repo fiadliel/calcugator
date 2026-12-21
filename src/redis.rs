@@ -1,9 +1,11 @@
 //! Optional Redis backend. Use a dedicated namespace on one writable primary.
 mod client;
 mod connection;
+mod delivery;
 mod sweeper;
 pub use client::{RedisClient, SettlementTiming};
-pub use sweeper::SweeperConfig;
+pub use delivery::SettlementStats;
+pub use sweeper::{SweepBacklog, SweeperConfig};
 
 use crate::{
     Bucket, BucketConfig, Capabilities, Charge, Error, GrantSettlement, Recovery, ReserveError,
@@ -93,7 +95,7 @@ impl RedisStore {
                 "renew" => "renew",
                 "sweep" => "sweep",
                 "time" => "time",
-                "report" | "usage" | "available" => "read",
+                "report" | "usage" | "available" | "backlog" => "read",
                 _ => "admin",
             };
             self.telemetry.attempt(op, start);
@@ -114,7 +116,7 @@ impl RedisStore {
     async fn execute<T: redis::FromRedisValue>(&self, args: [&str; 6]) -> Result<T, Error> {
         let (generation, mut connection) = self
             .connections
-            .acquire(async || {
+            .acquire(&self.telemetry, async || {
                 self.client
                     .get_multiplexed_async_connection()
                     .await

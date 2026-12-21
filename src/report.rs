@@ -1,5 +1,5 @@
 //! Live reporting is independent of admission and administration.
-use crate::{Bucket, Buckets, Error, Policy, Usage};
+use crate::{Error, Usage};
 use std::collections::BTreeMap;
 
 /// Inspect several payers without acquiring leases or administering plans.
@@ -69,56 +69,5 @@ impl PayerReport {
             }
             Usage::Balance { .. } => Availability::Temporary,
         }
-    }
-}
-
-impl<K: Bucket> Buckets<K> {
-    pub(super) fn report(&self, keys: &[K]) -> Result<QuotaReport<K>, Error> {
-        if keys.is_empty() {
-            return Err(Error::InvalidBucket);
-        }
-        let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
-        let second = ledger.now.as_secs();
-        let as_of_ms = u64::try_from(ledger.now.as_millis()).map_err(|_| Error::Internal)?;
-        let mut payers = BTreeMap::new();
-        for key in keys {
-            let usage = ledger.usage(key);
-            let policy = ledger.policy(key, key.policy());
-            let revision = ledger
-                .configs
-                .get(key)
-                .filter(|_| usage != Usage::Blocked)
-                .map(|config| config.revision);
-            let refill_per_sec = match policy {
-                Policy::TokenBucket { refill_per_sec, .. } => Some(refill_per_sec),
-                _ => None,
-            };
-            let reset_at_ms = policy
-                .window_left(second)
-                .map(|left| {
-                    second
-                        .checked_add(left)
-                        .and_then(|at| at.checked_mul(1000))
-                        .ok_or(Error::Internal)
-                })
-                .transpose()?;
-            // usage() has already discarded every expired counter for this key.
-            let next_expiry_ms = ledger
-                .windows
-                .next_expiry(key)
-                .map(|ns| u64::try_from(ns.div_ceil(1_000_000)).map_err(|_| Error::Internal))
-                .transpose()?;
-            let row = PayerReport {
-                usage,
-                revision,
-                refill_per_sec,
-                reset_at_ms,
-                next_expiry_ms,
-            };
-            if payers.insert(key.clone(), row).is_some() {
-                return Err(Error::InvalidBucket);
-            }
-        }
-        Ok(QuotaReport { as_of_ms, payers })
     }
 }

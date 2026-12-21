@@ -13,7 +13,7 @@ From the repository root, run
 cargo test -p calcugator --locked --all-features --test failures -- --ignored
 ```
 
-Expect fourteen passing tests. The worker test starts another copy of the test
+Expect fifteen passing tests. The worker test starts another copy of the test
 binary, so you may see an extra `running 1 test` line. The parent checks
 the child's exit status.
 
@@ -42,6 +42,7 @@ cargo test -p calcugator --locked --all-features --test failures -- \
 | Lost sweep reply | The driver reconnects and drains the remaining batches. Each expired debit is charged once. Shutdown interrupts the idle delay. |
 | Redis paused during shutdown | The driver waits for its active batch to time out and reports one failed sweep. |
 | Wrong Redis key type | The driver returns the script error to its caller. |
+| Two sweepers in one namespace | Both observe the same due counts and ages. Racing batches release each lease once before evicting due receipts. |
 | Cleanup backlog during admission | Each four-record sweep releases four expired slots ahead of older receipts while another worker remains live. After admissions stop, 144 receipts drain in bounded batches. |
 
 ## Isolation and limits

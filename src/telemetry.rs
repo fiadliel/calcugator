@@ -11,6 +11,32 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Process-local totals for one shadow wrapper, independent of event delivery.
+/// Fields are sampled separately and can change during a read.
+#[cfg(feature = "shadow")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ShadowStats {
+    /// Live admissions, including skipped and outstanding samples.
+    pub admitted: u64,
+    /// Candidate decisions allowing work.
+    pub allowed: u64,
+    /// Candidate decisions denying work.
+    pub denied: u64,
+    /// Candidate evaluation failures, including mapping errors.
+    pub failed: u64,
+    /// Live admissions skipped before evaluation. Excludes skipped renewals.
+    pub skipped: u64,
+    /// Total queue entries configured at construction.
+    pub capacity: usize,
+    /// Entries queued or reserved, including space for future settlement.
+    pub occupied: usize,
+    /// Time to start the most recently dequeued admission, before mapping.
+    pub last_queue_wait: Option<Duration>,
+    /// The worker stopped receiving jobs.
+    pub worker_closed: bool,
+}
+
 /// A low-cardinality measurement. No keys, request IDs, URLs or error text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -25,7 +51,7 @@ pub struct Event {
     pub reason: Option<&'static str>,
     /// Policy kind of the decisive payer for a denial.
     pub policy: Option<&'static str>,
-    /// Client-side elapsed time for an attempt.
+    /// Client-side elapsed time for an attempt or background delivery.
     pub elapsed: Option<Duration>,
 }
 
@@ -142,8 +168,39 @@ impl Telemetry {
     }
 
     #[cfg(feature = "redis")]
-    pub(crate) fn unconfirmed(&self) {
-        self.send(Event::new("settlement_unconfirmed", "settle", 1));
+    pub(crate) fn connection(
+        &self,
+        reconnect: bool,
+        start: Option<Instant>,
+        error: Option<&Error>,
+    ) {
+        if let Some(start) = start {
+            let operation = if reconnect { "reconnect" } else { "connect" };
+            self.send(Event {
+                elapsed: Some(start.elapsed()),
+                reason: error.map(|e| {
+                    if *e == Error::Unavailable {
+                        "unavailable"
+                    } else {
+                        "backend"
+                    }
+                }),
+                ..Event::new("attempt", operation, 1)
+            });
+        }
+    }
+
+    #[cfg(feature = "redis")]
+    pub(crate) fn delivery(&self, queued: Instant, confirmed: bool) {
+        let name = if confirmed {
+            "settlement_confirmed"
+        } else {
+            "settlement_unconfirmed"
+        };
+        self.send(Event {
+            elapsed: Some(queued.elapsed()),
+            ..Event::new(name, "settle", 1)
+        });
     }
 
     pub(crate) fn settled(&self, refunds: usize) {

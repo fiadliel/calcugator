@@ -211,3 +211,28 @@ def test_backend_failure_preserves_exception(client: Redis) -> None:
     assert any(
         e.name == "backend_failure" and e.reason == "unavailable" for e in events
     )
+
+
+def test_sweep_backlog(client: Redis) -> None:
+    namespace = f"backlog_{secrets.token_hex(16)}"
+    store = Store(client, namespace, {"slot": {"concurrent": 1}})
+    epoch = SUITE["epoch_ms"]
+    clock = f"calcugator:{{{namespace}}}:v1:clock"
+    client.set(clock, epoch)
+    request = store.request({"slot": 1}, 1000)
+    assert store.reserve(request) == {"open_ms": 1000}
+    assert store.sweep_backlog()["oldest_lease_lag_ms"] is None
+    client.set(clock, epoch + 1500)
+    assert store.sweep_backlog() == {
+        "as_of_ms": epoch + 1500,
+        "expired_leases": 1,
+        "oldest_lease_lag_ms": 500,
+        "cleanup_due": 0,
+        "oldest_cleanup_lag_ms": None,
+    }
+    assert store.sweep(1) == 1
+    assert store.sweep_backlog()["cleanup_due"] == 0
+    client.set(clock, epoch + 60_000)
+    assert store.sweep_backlog()["oldest_cleanup_lag_ms"] == 0
+    assert store.sweep(1) == 1
+    assert store.sweep_backlog()["oldest_cleanup_lag_ms"] is None

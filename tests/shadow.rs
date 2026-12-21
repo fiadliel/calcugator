@@ -125,11 +125,18 @@ fn stalled_worker_skips_samples_and_preserves_settlement_space() {
     drop(block_on(client.reserve_one(Key(10), 2)).unwrap());
     drop(first);
     assert_eq!(live.usage(&Key(10)).unwrap().available(), 10);
+    let stats = client.stats();
+    assert_eq!((stats.admitted, stats.skipped, stats.allowed), (2, 1, 0));
+    assert_eq!(stats.capacity, 2);
+    assert!((1..=2).contains(&stats.occupied));
+    assert!(!stats.worker_closed);
     let skipped = next(&events);
     assert_eq!(skipped.name, "shadow_skipped");
     assert_eq!(skipped.reason, Some("queue_full"));
     gate.wait();
     assert_eq!(next(&events).name, "shadow_allowed");
+    assert_eq!(client.stats().allowed, 1);
+    assert!(client.stats().last_queue_wait.is_some());
     drop(client);
     assert!(attempts.into_iter().any(|e| e.name == "refunded"));
 }
@@ -150,6 +157,7 @@ fn candidate_errors_and_disconnected_telemetry_leave_live_charges_intact() {
     assert_eq!(next(&events).reason, Some("duplicate_payer"));
     drop(block_on(client.reserve_one(Key(4), 1)).unwrap());
     assert_eq!(next(&events).name, "shadow_failed");
+    assert_eq!(client.stats().failed, 2);
     drop(events);
     drop(block_on(client.reserve_one(Key(4), 1)).unwrap());
     assert_eq!(live.usage(&Key(4)).unwrap().available(), 1);
@@ -322,7 +330,9 @@ fn sampling_pressure() {
         )
         .unwrap();
         run(&client, mode);
-        drop(client);
+        let busy = client.stats();
+        assert_eq!(busy.capacity, capacity);
+        assert!(busy.occupied <= capacity);
         let mut allowed = 0;
         let mut denied = 0;
         let mut skipped = 0;
@@ -335,6 +345,17 @@ fn sampling_pressure() {
                 _ => panic!("{event:?}"),
             }
         }
+        let stats = client.stats();
+        assert_eq!(stats.admitted, CALLS as u64);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.allowed, allowed as u64);
+        assert_eq!(stats.denied, denied as u64);
+        assert_eq!(stats.skipped, skipped as u64);
+        println!(
+            "{mode}: end of burst occupancy {}, last queue wait {:?}",
+            busy.occupied, stats.last_queue_wait
+        );
+        drop(client);
         assert_eq!(events.dropped(), 0);
         drop(events);
         assert!(matches!(
@@ -352,4 +373,30 @@ fn sampling_pressure() {
         }
         println!("{mode}: allowed {allowed}, denied {denied}, skipped {skipped}");
     }
+}
+
+#[test]
+fn shadow_coverage_survives_a_full_event_channel() {
+    let (events, _rx) = Telemetry::channel(size(1));
+    let client = ShadowClient::new(
+        Arc::new(MemoryClient::new(|_: &Key| Charge::Meter(0))),
+        MemoryClient::new(|_| Charge::Meter(0)),
+        |_, _| (Key(1), None),
+        size(16),
+        events.clone(),
+    )
+    .unwrap();
+    assert!(client.stats().last_queue_wait.is_none());
+    assert!(block_on(client.reserve_one(Key(10), 11)).is_err());
+    for units in [1, 2, 1, 2] {
+        drop(block_on(client.reserve_one(Key(10), units)).unwrap());
+    }
+    let start = std::time::Instant::now();
+    while events.dropped() < 3 || client.stats().occupied != 0 {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let stats = client.stats();
+    assert_eq!((stats.admitted, stats.allowed, stats.denied), (4, 2, 2));
+    assert_eq!((stats.failed, stats.skipped), (0, 0));
 }

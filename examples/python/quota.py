@@ -106,6 +106,14 @@ class Request:
         )
 
 
+class SweepBacklog(TypedDict):
+    as_of_ms: int
+    expired_leases: int
+    oldest_lease_lag_ms: int | None
+    cleanup_due: int
+    oldest_cleanup_lag_ms: int | None
+
+
 class QuotaReport(TypedDict):
     as_of_ms: int
     payers: dict[str, dict[str, int | str]]
@@ -173,7 +181,7 @@ class Store:
                 operation = "settle"
             case "reserve" | "renew" | "settle" | "sweep" | "time":
                 operation = op
-            case "usage" | "available" | "report":
+            case "usage" | "available" | "report" | "backlog":
                 operation = "read"
             case _:
                 operation = "admin"
@@ -412,6 +420,25 @@ class Store:
             "retired": "retired",
             "incompatible": "invalid_bucket",
         }[code]
+
+    def sweep_backlog(self) -> SweepBacklog:
+        """Read due work at one namespace clock instant without sweeping."""
+        code, now, counts = self._call("backlog")
+        if (
+            code != "backlog"
+            or not isinstance(counts, list)
+            or len(counts) != 4
+            or any(type(n) is not int or n < 0 for n in (now, *counts))
+        ):
+            raise RuntimeError("Unexpected backlog reply")
+        leases, lease_lag, cleanup, cleanup_lag = counts
+        return {
+            "as_of_ms": now,
+            "expired_leases": leases,
+            "oldest_lease_lag_ms": lease_lag if leases else None,
+            "cleanup_due": cleanup,
+            "oldest_cleanup_lag_ms": cleanup_lag if cleanup else None,
+        }
 
     def sweep(self, limit: int) -> int:
         code, count, expired = self._call("sweep", str(unsigned(limit, 256, 1)))

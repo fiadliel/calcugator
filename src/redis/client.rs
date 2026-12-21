@@ -59,6 +59,7 @@ pub struct RedisClient<K> {
     ttl: Duration,
     timing: SettlementTiming,
     closing: AtomicBool,
+    deliveries: Option<Arc<super::delivery::Tracker>>,
     pending: Arc<tokio::sync::RwLock<()>>,
     sample: Mutex<Option<Sample>>,
     charge: fn(&K) -> Charge,
@@ -98,6 +99,7 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
         let ttl = request_timeout + timing.total + MARGIN;
         crate::leases::validate_ttl(ttl)?;
         Ok(Self {
+            deliveries: super::delivery::Tracker::new(&store.telemetry),
             store,
             ttl,
             timing,
@@ -106,6 +108,13 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
             charge,
             sample: Mutex::new(None),
         })
+    }
+
+    /// Read pending delivery age and totals, even when the event channel is full.
+    /// Returns `None` if store telemetry was disabled at construction.
+    #[must_use]
+    pub fn settlement_stats(&self) -> Option<super::SettlementStats> {
+        self.deliveries.as_ref().map(|tracker| tracker.snapshot())
     }
 
     /// Stop accepting leases and wait for pending acquisitions, live leases
@@ -283,16 +292,20 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
             amounts,
         };
         let issued_ms = request.id.issued_ms;
+        let deliveries = self.deliveries.clone();
         let result = Lease::acquire(self.store.clone(), request, move |report| {
             let queued = Instant::now();
+            let delivery = deliveries.map(|tracker| tracker.enqueue(queued));
             runtime.spawn(async move {
                 let _guard = pending;
+                let mut delivery = delivery;
                 let timing = SettlementTiming {
                     total: timing.total.saturating_sub(queued.elapsed()),
                     ..timing
                 };
-                if settle_with_retry(timing, || report.send()).await.is_none() {
-                    report.store.telemetry.unconfirmed();
+                let outcome = settle_with_retry(timing, || report.send()).await;
+                if let Some(delivery) = &mut delivery {
+                    delivery.confirmed = outcome.is_some();
                 }
             });
         })

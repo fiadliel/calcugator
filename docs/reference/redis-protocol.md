@@ -38,7 +38,7 @@ calcugator:{demo}:v1:refs
 
 Send strings in all seven argument positions. A dash in the table means
 an empty string. Argument 7 is always `60000`, the replay window in
-milliseconds. Except for `usage` and `report`, the reply is an array of a string code and two integers
+milliseconds. Except for `usage`, `report` and `backlog`, the reply is an array of a string code and two integers
 `[code, value, index]`. Both integers default to zero.
 
 | 1. Operation | 2 | 3 | 4 | 5 | 6 | Success code and value |
@@ -56,6 +56,7 @@ milliseconds. Except for `usage` and `report`, the reply is an array of a string
 | `close_allowance` | – | – | – | default row | – | `closed` |
 | `finalize_grant` | – | – | – | default row | – | `["balance", spent, held]` |
 | `retire_allowance` | – | – | – | default row | – | `retired` or `pending` |
+| `backlog` | – | – | – | – | – | [Cleanup backlog](#cleanup-backlog) |
 | `sweep` | batch size | – | – | – | – | `swept`, records processed |
 
 For [grant finalization](contract.md#optional-grant-finalization), the
@@ -69,6 +70,20 @@ retirement returns `pending`, sweep and retry later. Administration can
 return `incompatible` for invalid transitions, `revision` for conflicting
 plans or `closed` for a blocked grant or allowance. See
 [plan changes](quota.md#tenant-plan-changes) and [grant rules](quota.md#session-grants).
+
+## Cleanup backlog
+
+Send `backlog` with empty arguments 2 through 6. The reply is
+`["backlog", as_of_ms, [expired_leases, lease_lag_ms, cleanup_due, cleanup_lag_ms]]`.
+The two pairs count due members in `deadlines` and `cleanup`, respectively.
+Each lag is the number of milliseconds since the earliest due score.
+When the count is zero the wire lag is zero and clients return no lag.
+A positive count with zero lag means the earliest member is due now.
+
+The script uses `ZCOUNT` and a bounded `ZRANGEBYSCORE` on each nonempty
+due set. Only the namespace clock advances. The optional `observe`
+argument leaves the reply unchanged. This operation is separate from
+`sweep` so dashboards can check a stalled driver without processing work.
 
 ## Optional telemetry replies
 
