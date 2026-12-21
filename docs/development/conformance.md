@@ -30,6 +30,28 @@ creates a fresh namespace per scenario and leaves test data behind. It
 advances only the test namespace's monotonic clock to a future epoch.
 Never use a production namespace for these tests.
 
+## Compare generated operations across stores
+
+Run the [differential test](../../tests/redis/differential.rs) with the
+same disposable Redis instance. CI runs it as part of the Redis tests.
+
+```sh
+CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
+  cargo test --release --locked -p calcugator --all-features --test redis -- \
+  --ignored --exact differential::seeded_operations_match
+```
+
+Expect one passing test. By default it runs four repeatable sequences
+of 512 operations. To replay a failure, set `CALCUGATOR_TEST_SEED` to
+the decimal seed in the assertion message and repeat the command with
+the same lockfile.
+
+The test compares admission decisions, replay, settlement, plan updates
+and grant operations on synchronized clocks. It checks all seven payers
+after every step. Sweeps drain both stores before comparison because
+each backend can count different internal cleanup records. Add a portable
+scenario for any mismatch once you've established the expected result.
+
 ## Check the Python binding
 
 Follow the [Python example](../../examples/python/README.md) to run the
@@ -64,7 +86,11 @@ same scenarios through redis-py and replay reservations between languages.
 | `report` | Array of payer names | [Live report](../reference/contract.md#live-reports) or `invalid_bucket` |
 | `usage` | Payer name | Snapshot with `free` or `blocked` |
 | `publish` | Payer name and plan name | `published` or error code |
+| `finalize` | Grant name | [Grant settlement](../reference/contract.md#optional-grant-finalization) or error code |
 | `create`, `close`, `retire` | Payer name | `active`, `closed`, `pending`, `retired` or error code |
+
+For the optional grant extension, append the [finalization scenarios](../../spec/grant-finalization.json)
+to the core scenarios and use the same epoch. Both repository runners do this.
 
 Use [semantic result codes](../reference/contract.md#result-codes).
 A denial object contains `denied` and `payer`, plus `seconds` only for

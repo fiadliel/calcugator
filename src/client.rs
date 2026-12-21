@@ -1,6 +1,6 @@
 use crate::{
-    Bucket, BucketConfig, Buckets, Capabilities, Charge, Error, Lease, MemoryHold, QuotaAdmin,
-    Reservation, ReserveError, leases::Deadline,
+    Bucket, BucketConfig, Buckets, Capabilities, Charge, Error, GrantSettlement, Lease, MemoryHold,
+    QuotaAdmin, Reservation, ReserveError, leases::Deadline,
 };
 use std::{
     collections::BTreeMap,
@@ -236,6 +236,18 @@ impl<K: Bucket + Send + Sync + 'static> MemoryClient<K> {
         local.buckets.close_allowance(key)
     }
 
+    /// Close a grant and retain its balance until explicit retirement.
+    /// See [`crate::QuotaAdmin::finalize_grant`] for the settlement sequence.
+    ///
+    /// # Errors
+    /// Rejects missing or ordinarily closed grants, invalid keys and backend failures.
+    pub fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        let mut local = self.local.lock().map_err(|_| Error::Unavailable)?;
+        local.refresh().map_err(|_| Error::Unavailable)?;
+        local.sweep(256);
+        local.buckets.finalize_grant(key)
+    }
+
     /// Remove the plan and balance once all local debits settle or expire.
     /// Local clients retain no replay receipts. Retry if this returns false.
     ///
@@ -375,6 +387,10 @@ impl<K: Bucket + Send + Sync + 'static> QuotaAdmin<K> for MemoryClient<K> {
 
     async fn close_allowance(&self, key: K) -> Result<(), Error> {
         self.close_allowance(key)
+    }
+
+    async fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        self.finalize_grant(key)
     }
 
     async fn retire_allowance(&self, key: &K) -> Result<bool, Error> {

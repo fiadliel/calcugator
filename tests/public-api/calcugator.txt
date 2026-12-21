@@ -37,6 +37,7 @@ impl<K: calcugator::Bucket> calcugator::leases::MemoryStore<K>
 pub fn calcugator::leases::MemoryStore<K>::advance(&self, core::time::Duration) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
@@ -49,6 +50,7 @@ impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator
 pub const calcugator::leases::MemoryStore<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::leases::MemoryStore<K>
@@ -116,6 +118,7 @@ pub struct calcugator::redis::RedisClient<K>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::redis::RedisClient<K>
 pub async fn calcugator::redis::RedisClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::lease(&self, alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Lease<K>, calcugator::ReserveError<K>>
 pub async fn calcugator::redis::RedisClient<K>::lease_configured(&self, alloc::collections::btree::map::BTreeMap<K, u64>, alloc::collections::btree::map::BTreeMap<K, calcugator::BucketConfig>) -> core::result::Result<calcugator::leases::Lease<K>, calcugator::ReserveError<K>>
 pub fn calcugator::redis::RedisClient<K>::new(alloc::rcs::arc::Arc<calcugator::redis::RedisStore>, core::time::Duration, fn(&K) -> calcugator::Charge) -> core::result::Result<Self, calcugator::Error>
@@ -131,6 +134,7 @@ impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 
 pub const calcugator::redis::RedisClient<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::redis::RedisClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaClient<K> for calcugator::redis::RedisClient<K>
@@ -149,6 +153,7 @@ pub struct calcugator::redis::RedisStore
 impl calcugator::redis::RedisStore
 pub async fn calcugator::redis::RedisStore::close_allowance<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync>(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisStore::create_grant<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync>(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::finalize_grant<K: calcugator::redis::RedisKey + core::marker::Sync>(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::redis::RedisStore::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
 pub fn calcugator::redis::RedisStore::new(calcugator::redis::RedisConfig<'_>) -> core::result::Result<Self, calcugator::Error>
 pub async fn calcugator::redis::RedisStore::publish<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync>(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
@@ -160,6 +165,7 @@ impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> c
 pub const calcugator::redis::RedisStore::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::redis::RedisStore::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisStore::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::redis::RedisStore::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisStore::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisStore
@@ -267,6 +273,21 @@ impl core::marker::Copy for calcugator::Error
 impl core::marker::StructuralPartialEq for calcugator::Error
 impl<K> core::convert::From<calcugator::Error> for calcugator::ReserveError<K>
 pub fn calcugator::ReserveError<K>::from(calcugator::Error) -> Self
+pub enum calcugator::GrantSettlement
+pub calcugator::GrantSettlement::Draining
+pub calcugator::GrantSettlement::Draining::held: u64
+pub calcugator::GrantSettlement::Draining::spent: u64
+pub calcugator::GrantSettlement::Final
+pub calcugator::GrantSettlement::Final::spent: u64
+impl core::clone::Clone for calcugator::GrantSettlement
+pub fn calcugator::GrantSettlement::clone(&self) -> Self
+impl core::cmp::Eq for calcugator::GrantSettlement
+impl core::cmp::PartialEq for calcugator::GrantSettlement
+pub fn calcugator::GrantSettlement::eq(&self, &Self) -> bool
+impl core::fmt::Debug for calcugator::GrantSettlement
+pub fn calcugator::GrantSettlement::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for calcugator::GrantSettlement
+impl core::marker::StructuralPartialEq for calcugator::GrantSettlement
 pub enum calcugator::Policy
 pub calcugator::Policy::Allowance
 pub calcugator::Policy::Allowance::capacity: u64
@@ -414,6 +435,7 @@ impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> 
 pub fn calcugator::MemoryClient<K>::advance(&self, core::time::Duration) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::MemoryClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::MemoryClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::MemoryClient<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub fn calcugator::MemoryClient<K>::manual(fn(&K) -> calcugator::Charge) -> Self
 pub fn calcugator::MemoryClient<K>::new(fn(&K) -> calcugator::Charge) -> Self
 pub fn calcugator::MemoryClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
@@ -428,6 +450,7 @@ impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> 
 pub const calcugator::MemoryClient<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::MemoryClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::MemoryClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::MemoryClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::MemoryClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaClient<K> for calcugator::MemoryClient<K>
@@ -441,6 +464,7 @@ impl<K: calcugator::Bucket> calcugator::leases::MemoryStore<K>
 pub fn calcugator::leases::MemoryStore<K>::advance(&self, core::time::Duration) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub fn calcugator::leases::MemoryStore<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
@@ -453,6 +477,7 @@ impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator
 pub const calcugator::leases::MemoryStore<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::leases::MemoryStore<K>
@@ -513,30 +538,35 @@ pub trait calcugator::QuotaAdmin<K>: core::marker::Send + core::marker::Sync
 pub const calcugator::QuotaAdmin::CAPABILITIES: calcugator::Capabilities
 pub fn calcugator::QuotaAdmin::close_allowance(&self, K) -> impl core::future::future::Future<Output = core::result::Result<(), calcugator::Error>> + core::marker::Send
 pub fn calcugator::QuotaAdmin::create_grant(&self, K) -> impl core::future::future::Future<Output = core::result::Result<(), calcugator::Error>> + core::marker::Send
+pub fn calcugator::QuotaAdmin::finalize_grant(&self, &K) -> impl core::future::future::Future<Output = core::result::Result<calcugator::GrantSettlement, calcugator::Error>> + core::marker::Send
 pub fn calcugator::QuotaAdmin::publish(&self, K, calcugator::BucketConfig) -> impl core::future::future::Future<Output = core::result::Result<(), calcugator::Error>> + core::marker::Send
 pub fn calcugator::QuotaAdmin::retire_allowance(&self, &K) -> impl core::future::future::Future<Output = core::result::Result<bool, calcugator::Error>> + core::marker::Send
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::MemoryClient<K>
 pub const calcugator::MemoryClient<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::MemoryClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::MemoryClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::MemoryClient<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::MemoryClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::MemoryClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::leases::MemoryStore<K>
 pub const calcugator::leases::MemoryStore<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::leases::MemoryStore<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::leases::MemoryStore<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::QuotaAdmin<K> for calcugator::redis::RedisClient<K>
 pub const calcugator::redis::RedisClient<K>::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::redis::RedisClient<K>::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisClient<K>::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisClient<K>::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaAdmin<K> for calcugator::redis::RedisStore
 pub const calcugator::redis::RedisStore::CAPABILITIES: calcugator::Capabilities
 pub async fn calcugator::redis::RedisStore::close_allowance(&self, K) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisStore::create_grant(&self, K) -> core::result::Result<(), calcugator::Error>
+pub async fn calcugator::redis::RedisStore::finalize_grant(&self, &K) -> core::result::Result<calcugator::GrantSettlement, calcugator::Error>
 pub async fn calcugator::redis::RedisStore::publish(&self, K, calcugator::BucketConfig) -> core::result::Result<(), calcugator::Error>
 pub async fn calcugator::redis::RedisStore::retire_allowance(&self, &K) -> core::result::Result<bool, calcugator::Error>
 pub trait calcugator::QuotaClient<K: calcugator::Bucket>: core::marker::Send + core::marker::Sync

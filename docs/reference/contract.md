@@ -84,6 +84,28 @@ zero on a downgrade. A closed allowance or absent grant reports `blocked`.
 Follow the [grant identity and recovery rules](quota.md#session-grants)
 before deleting a marker.
 
+## Optional grant finalization
+
+Agree on support for this extension before sharing grants. Run its
+[additional scenarios](../../spec/grant-finalization.json) separately
+from the core 1.0 requirements.
+
+`finalize_grant` atomically closes an active grant and reads its accounting.
+Repeat calls read the retained balance. Block new reservations, creation
+and publication. Preserve existing lease settlement, expiry and replay.
+Public usage and reports follow the closed allowance rules.
+
+| Condition | Result |
+| --- | --- |
+| Positive held units | `{"state":"draining","spent":1,"held":4}` with the current counts |
+| Zero held units | `{"state":"final","spent":5}` with the immutable total, including expiry charges |
+| Missing, ordinarily closed or retired grant | `allowance_closed` |
+| Other policy | `invalid_bucket` |
+
+Retain the grant through ordinary close retries, sweeps and receipt removal.
+Only explicit retirement can delete it. The creation deadline and receipts
+can delay retirement even after the total becomes final.
+
 ## Live reports
 
 Supply a nonempty list of distinct payers. Empty lists, duplicate keys

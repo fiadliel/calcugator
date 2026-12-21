@@ -52,8 +52,15 @@ milliseconds. Except for `usage` and `report`, the reply is an array of a string
 | `publish` | – | – | – | plan row | default row | `published` |
 | `create_grant` | – | – | – | default row | – | `active` |
 | `close_allowance` | – | – | – | default row | – | `closed` |
+| `finalize_grant` | – | – | – | default row | – | `["balance", spent, held]` |
 | `retire_allowance` | – | – | – | default row | – | `retired` or `pending` |
 | `sweep` | batch size | – | – | – | – | `swept`, records processed |
+
+For [grant finalization](contract.md#optional-grant-finalization), the
+third integer counts held units. Zero means the total is final. Map
+`closed` to `allowance_closed` and `incompatible` to `invalid_bucket`.
+Upgrade all script callers, including sweepers, before using this operation.
+Older scripts can delete a retained grant when its last receipt expires.
 
 Use batches of 1 to 256. Schedule sweeps independently of workers. If
 retirement returns `pending`, sweep and retry later. Administration can

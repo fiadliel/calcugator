@@ -1,7 +1,8 @@
 //! Run the portable contract against the public stores. See docs/development/conformance.md.
 use calcugator::{
-    Availability, Bucket, BucketConfig, Charge, Error, MemoryStore, Policy, Precision, QuotaAdmin,
-    QuotaReport, QuotaReporter, QuotaStore, Recovery, ReserveError, Telemetry, Usage,
+    Availability, Bucket, BucketConfig, Charge, Error, GrantSettlement, MemoryStore, Policy,
+    Precision, QuotaAdmin, QuotaReport, QuotaReporter, QuotaStore, Recovery, ReserveError,
+    Telemetry, Usage,
     leases::{Outcome, Request, ReservationId, Status},
     telemetry::Event,
 };
@@ -153,6 +154,7 @@ enum Operation {
     Publish(String, String),
     Create(String),
     Close(String),
+    Finalize(String),
     Retire(String),
 }
 
@@ -358,6 +360,17 @@ impl Scenario {
                         .close_allowance(self.key(key))
                         .await
                         .map_or_else(failure, |()| json!("closed")),
+                    Operation::Finalize(key) => store
+                        .finalize_grant(&self.key(key))
+                        .await
+                        .map_or_else(failure, |result| match result {
+                            GrantSettlement::Draining { spent, held } => {
+                                json!({"state":"draining","spent":spent,"held":held})
+                            }
+                            GrantSettlement::Final { spent } => {
+                                json!({"state":"final","spent":spent})
+                            }
+                        }),
                     Operation::Retire(key) => store
                         .retire_allowance(&self.key(key))
                         .await
@@ -393,9 +406,13 @@ impl Scenario {
 }
 
 fn suite() -> Suite {
-    let suite: Suite = serde_json::from_str(include_str!("../spec/conformance.json")).unwrap();
+    let mut suite: Suite = serde_json::from_str(include_str!("../spec/conformance.json")).unwrap();
     assert_eq!(suite.contract, "1.0");
     assert!(!suite.scenarios.is_empty());
+    let grants: Vec<Scenario> =
+        serde_json::from_str(include_str!("../spec/grant-finalization.json")).unwrap();
+    assert!(!grants.is_empty());
+    suite.scenarios.extend(grants);
     suite
 }
 

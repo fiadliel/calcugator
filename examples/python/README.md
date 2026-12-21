@@ -5,6 +5,9 @@ This experimental, synchronous [Python example](quota.py) uses redis-py and
 the repository's [Lua script](../../src/leases.lua). Keep the checkout
 intact. You can run the demo and Python tests without installing Rust.
 
+For funded sessions, use `Store.finalize_grant` and follow the
+[external ledger guide](../../docs/how-to/ledger.md).
+
 ## Run the demo
 
 Install [mise](https://mise.jdx.dev/) and start a disposable Redis instance

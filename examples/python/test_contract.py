@@ -16,6 +16,7 @@ from quota import ROOT, Plan, Request, Store
 from telemetry import OpenTelemetryMetrics, Telemetry
 
 SUITE = json.loads((ROOT / "spec/conformance.json").read_text(encoding="utf-8"))
+GRANTS = json.loads((ROOT / "spec/grant-finalization.json").read_text(encoding="utf-8"))
 VECTOR = json.loads((ROOT / "spec/redis-reservation.json").read_text(encoding="utf-8"))
 
 
@@ -40,7 +41,9 @@ def race(store: Store, first: Request, second: Request) -> list:
         )
 
 
-@pytest.mark.parametrize("case", SUITE["scenarios"], ids=lambda case: case["name"])
+@pytest.mark.parametrize(
+    "case", SUITE["scenarios"] + GRANTS, ids=lambda case: case["name"]
+)
 def test_scenario(client: Redis, case: dict[str, Any]) -> None:
     assert SUITE["contract"] == "1.0"
     namespace = f"python_{secrets.token_hex(16)}"
@@ -91,6 +94,8 @@ def test_scenario(client: Redis, case: dict[str, Any]) -> None:
                 actual = "swept"
             case "publish":
                 actual = store.publish(args[0], plans[args[1]])
+            case "finalize":
+                actual = store.finalize_grant(args)
             case "create" | "close" | "retire":
                 actual = store.grant(op, args)
             case _:

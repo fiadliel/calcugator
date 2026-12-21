@@ -1,0 +1,55 @@
+[
+  {
+    "name":"Finalize a revised grant across settlement, expiry and receipt cleanup",
+    "payers":{"session":{"grant":{"capacity":4,"create_before_ms":4102444801000}}},
+    "plans":{"larger":{"revision":1,"policy":{"grant":{"capacity":8,"create_before_ms":4102444801000}}}},
+    "requests":{
+      "a":{"nonce":1,"ttl_ms":5000,"amounts":{"session":3},"plans":{"session":"larger"}},
+      "b":{"nonce":2,"ttl_ms":5000,"amounts":{"session":4},"plans":{"session":"larger"}},
+      "c":{"nonce":3,"ttl_ms":5000,"amounts":{"session":1},"plans":{"session":"larger"}}
+    },
+    "steps":[
+      [{"finalize":"session"},"allowance_closed"],
+      [{"create":"session"},"active"],
+      [{"publish":["session","larger"]},"published"],
+      [{"reserve":"a"},{"open_ms":5000}],
+      [{"reserve":"b"},{"open_ms":5000}],
+      [{"finalize":"session"},{"state":"draining","spent":0,"held":7}],
+      [{"close":"session"},"closed"],
+      [{"create":"session"},"allowance_closed"],
+      [{"publish":["session","larger"]},"allowance_closed"],
+      [{"reserve":"c"},{"denied":"allowance_closed","payer":"session"}],
+      [{"usage":"session"},"blocked"],
+      [{"report":["session"]},{"as_of_ms":4102444800000,"payers":{"session":{"state":"closed","free":0}}}],
+      [{"settle":["a",{"session":1}]},"settled"],
+      [{"finalize":"session"},{"state":"draining","spent":1,"held":4}],
+      [{"advance":5000},"advanced"],
+      [{"sweep":32},"swept"],
+      [{"finalize":"session"},{"state":"final","spent":5}],
+      [{"retire":"session"},"pending"],
+      [{"advance":55000},"advanced"],
+      [{"sweep":32},"swept"],
+      [{"finalize":"session"},{"state":"final","spent":5}],
+      [{"retire":"session"},"retired"],
+      [{"finalize":"session"},"allowance_closed"]
+    ]
+  },
+  {
+    "name":"Only a known active or finalizing grant can report zero spend",
+    "payers":{"unused":{"grant":{"capacity":3,"create_before_ms":4102444801000}},"ordinary":{"grant":{"capacity":2,"create_before_ms":4102444801000}},"credits":{"allowance":7}},
+    "requests":{},
+    "steps":[
+      [{"finalize":"credits"},"invalid_bucket"],
+      [{"create":"ordinary"},"active"],
+      [{"close":"ordinary"},"closed"],
+      [{"finalize":"ordinary"},"allowance_closed"],
+      [{"create":"unused"},"active"],
+      [{"finalize":"unused"},{"state":"final","spent":0}],
+      [{"retire":"unused"},"pending"],
+      [{"advance":1000},"advanced"],
+      [{"sweep":32},"swept"],
+      [{"finalize":"unused"},{"state":"final","spent":0}],
+      [{"retire":"unused"},"retired"]
+    ]
+  }
+]

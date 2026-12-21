@@ -27,7 +27,8 @@ Use `&impl QuotaClient<K>` to write one function for both backends.
 The trait provides `reserve_one`, `reserve` and `reserve_configured`.
 For code that also manages plans and allowances, use
 `&(impl QuotaClient<K> + QuotaAdmin<K>)`. The second bound adds `create_grant`,
-`publish`, `close_allowance` and `retire_allowance`. Await these methods in generic
+`publish`, `close_allowance`, `finalize_grant` and `retire_allowance`. Await these
+methods in generic
 code. The concrete `MemoryClient` provides synchronous administration
 methods. These bounds restrict generic code. Both concrete clients still
 support administration.
@@ -273,6 +274,10 @@ Include the deadline in the key's ordering and Redis encoding. Never extend
 it, reuse an ID or accept a replacement key from a worker. After cleanup
 the store has no history to detect a newly issued grant for the same session.
 
+For [external ledger settlement](../how-to/ledger.md), replace steps 4 and 5
+with [grant finalization](contract.md#optional-grant-finalization). Only
+ordinary closure schedules the grant for automatic cleanup.
+
 1. Choose `create_before_ms` once. Use Unix milliseconds for Redis and
    `MemoryClient::new`. Manual clocks start at zero. Both stores accept
    timestamps up to 99,999,999,999,999 ms. For Redis, you can get the store
@@ -436,6 +441,16 @@ I/O and time enabled. Import `RedisClient`, `RedisStore`, `RedisConfig` and
 Share one `RedisClient` across requests to reuse a timestamp from Redis.
 Each reservation still gets a fresh random nonce. The client never
 advances the timestamp using its own clock.
+
+Each `RedisStore` shares a multiplexed connection. Concurrent callers wait
+for the same connection attempt and receive its result. When a connection
+breaks, the next call can reconnect immediately. If connection setup fails,
+the next attempt waits until 20 ms after the failure. Consecutive failures
+double the delay up to 200 ms. The delay counts against settlement
+deadlines. A late error on an old connection leaves its replacement intact.
+
+Reconnection doesn't replay a command. After an ambiguous reply, follow
+the [lease replay rules](#lease-protocol) and reuse the original ID.
 
 If the timestamp falls outside the replay window, the client rejects that
 operation and discards the stale timestamp. Only a new operation can

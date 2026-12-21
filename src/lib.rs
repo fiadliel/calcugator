@@ -302,6 +302,33 @@ impl Capabilities {
     }
 }
 
+/// Accounting for a grant closed for external settlement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantSettlement {
+    /// Existing reservations can still change the total.
+    Draining {
+        /// Units already charged, including expired holds.
+        spent: u64,
+        /// Units awaiting settlement or expiry.
+        held: u64,
+    },
+    /// No outstanding debit can change this total.
+    Final {
+        /// Units to settle with the external ledger.
+        spent: u64,
+    },
+}
+
+impl GrantSettlement {
+    fn new(spent: u64, held: u64) -> Self {
+        if held == 0 {
+            Self::Final { spent }
+        } else {
+            Self::Draining { spent, held }
+        }
+    }
+}
+
 /// Administrative access to plans and allowances, separate from request settlement.
 pub trait QuotaAdmin<K>: Send + Sync {
     /// Storage limits for this backend.
@@ -321,6 +348,14 @@ pub trait QuotaAdmin<K>: Send + Sync {
         &self,
         key: K,
     ) -> impl Future<Output = std::result::Result<(), Error>> + Send;
+    /// Close an active grant and retain its accounting until explicit retirement.
+    /// Use this in place of ordinary closure. Sweep and repeat until the result
+    /// is [final](GrantSettlement::Final). Retire only after external settlement.
+    /// Missing and ordinarily closed grants return [`Error::AllowanceClosed`].
+    fn finalize_grant(
+        &self,
+        key: &K,
+    ) -> impl Future<Output = std::result::Result<GrantSettlement, Error>> + Send;
     /// Remove a closed allowance's balance and plan. Grants also lose their
     /// marker once creation expires. Ordinary allowances retain it.
     /// Returns false while creation, debits or receipts remain possible. Rejects active keys.
@@ -348,6 +383,11 @@ impl<K: Bucket + Send + Sync> QuotaAdmin<K> for MemoryStore<K> {
     #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
     async fn close_allowance(&self, key: K) -> std::result::Result<(), Error> {
         self.close_allowance(key)
+    }
+
+    #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
+    async fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        self.finalize_grant(key)
     }
 
     #[expect(clippy::unused_async_trait_impl, reason = "Commit on first poll")]
@@ -394,6 +434,8 @@ struct Ledger<K> {
     windows: sliding::Windows<K>,
     configs: BTreeMap<K, BucketConfig>,
     grants: BTreeSet<K>,
+    // Disjoint from ordinary closed keys, which are eligible for automatic cleanup.
+    finalizing: BTreeSet<K>,
     grant_cleanup: BTreeSet<(u64, K)>,
     closed: BTreeSet<K>,
     balances: BTreeMap<K, Balance>,
@@ -470,6 +512,7 @@ impl<K: Bucket> Ledger<K> {
     }
 
     fn remove_grant(&mut self, key: &K) {
+        self.finalizing.remove(key);
         self.closed.remove(key);
         self.balances.remove(key);
         self.configs.remove(key);
@@ -614,6 +657,7 @@ impl<K: Bucket> Buckets<K> {
             windows: sliding::Windows::new(),
             configs: BTreeMap::new(),
             grants: BTreeSet::new(),
+            finalizing: BTreeSet::new(),
             grant_cleanup: BTreeSet::new(),
             closed: BTreeSet::new(),
             balances: BTreeMap::new(),
@@ -658,7 +702,10 @@ impl<K: Bucket> Buckets<K> {
         if ledger.grants.contains(&key) {
             return Ok(());
         }
-        if ledger.closed.contains(&key) || ledger.now >= Duration::from_millis(create_before_ms) {
+        if ledger.closed.contains(&key)
+            || ledger.finalizing.contains(&key)
+            || ledger.now >= Duration::from_millis(create_before_ms)
+        {
             return Err(Error::AllowanceClosed);
         }
         ledger.grants.insert(key);
@@ -672,6 +719,9 @@ impl<K: Bucket> Buckets<K> {
                 create_before_ms, ..
             } => {
                 Capabilities::MEMORY.validate(key.policy())?;
+                if ledger.finalizing.contains(&key) {
+                    return Ok(());
+                }
                 if !ledger.grants.remove(&key)
                     && ledger.now >= Duration::from_millis(create_before_ms)
                 {
@@ -684,6 +734,22 @@ impl<K: Bucket> Buckets<K> {
         }
         ledger.closed.insert(key);
         Ok(())
+    }
+
+    fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        let policy = key.policy();
+        if !matches!(policy, Policy::Grant { .. }) {
+            return Err(Error::InvalidBucket);
+        }
+        Capabilities::MEMORY.validate(policy)?;
+        let mut ledger = self.0.lock().map_err(|_| Error::Unavailable)?;
+        if ledger.grants.remove(key) {
+            ledger.finalizing.insert(key.clone());
+        } else if !ledger.finalizing.contains(key) {
+            return Err(Error::AllowanceClosed);
+        }
+        let balance = ledger.balance(key, policy);
+        Ok(GrantSettlement::new(balance.spent, balance.held))
     }
 
     fn retire_allowance(&self, key: &K, pending: bool) -> std::result::Result<bool, Error> {

@@ -865,3 +865,6 @@ async fn invalid_client_requests_never_contact_redis() {
         Err(ReserveError::Failed(Error::ClientClosed))
     ));
 }
+
+#[path = "redis/differential.rs"]
+mod differential;

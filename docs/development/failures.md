@@ -13,7 +13,7 @@ From the repository root, run
 cargo test -p calcugator --locked --all-features --test failures -- --ignored
 ```
 
-Expect six passing tests. The worker test starts another copy of the test
+Expect seven passing tests. The worker test starts another copy of the test
 binary, so you may see an extra `running 1 test` line. The parent checks
 the child's exit status.
 
@@ -32,6 +32,7 @@ cargo test -p calcugator --locked --all-features --test failures -- \
 | Disconnect during reserve | Before commit, no debit exists. After commit, retrying the same ID returns the remaining time on the original lease. |
 | Disconnect during automatic admission or settlement | The client retries once. The operation spends two credits and releases its slot exactly once. Replaying a lost success doesn't fabricate a second event. |
 | Redis down during settlement | Both attempts fail. After restart the hold survives. Sweeping at the deadline charges all five credits and releases the slot, even with a full telemetry buffer. |
+| Shared connection lost during an outage | Two waves of 32 callers fail while Redis is offline. After restart, 32 callers share one new connection. Replaying a reservation preserves its debit and settlement releases its slot. |
 | Worker exits during dispatch | Neither destructor runs. A sweep one millisecond before expiry leaves the hold intact. A sweep at expiry releases the slot. |
 | Redis crashes and its clock falls behind | Acknowledged receipts, held units and the clock floor survive restart. A forward jump past cutoff prevents replay. A second restart after cleanup cannot reopen an old ID. |
 | Cleanup backlog during admission | Each four-record sweep releases four expired slots ahead of older receipts while another worker remains live. After admissions stop, 144 receipts drain in bounded batches. |

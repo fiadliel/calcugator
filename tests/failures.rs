@@ -374,3 +374,40 @@ async fn bounded_sweeps_release_slots_while_admission_continues() {
     assert_eq!(store.sweep(batch).await.unwrap(), 0);
     balances(&store, 320, 0).await;
 }
+
+#[tokio::test]
+#[ignore = "starts disposable redis-server"]
+async fn concurrent_reconnect_recovers_one_shared_store() {
+    use futures::future::join_all;
+
+    let mut server = Server::new();
+    server.advance_to(START);
+    let store = server.store();
+    let req = request(&store, 1).await;
+    assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+    server.crash();
+    // Discard the original socket, then race callers against the offline server.
+    assert_eq!(store.issue(2).await, Err(Error::Unavailable));
+    let wave = || join_all((0..32).map(|nonce| store.issue(nonce + 10)));
+    for _ in 0..2 {
+        let results = tokio::time::timeout(Duration::from_secs(5), wave())
+            .await
+            .unwrap();
+        assert!(results.iter().all(|r| *r == Err(Error::Unavailable)));
+    }
+    server.start();
+    let results = tokio::time::timeout(Duration::from_secs(5), wave())
+        .await
+        .unwrap();
+    for result in results {
+        assert_eq!(result.unwrap().issued_ms, START);
+    }
+    // The restart retained the original debit. Replay and settle it exactly once.
+    assert!(matches!(store.reserve(&req).await, Ok(Status::Open { .. })));
+    balances(&store, 0, 1).await;
+    assert_eq!(store.settle(&req, &amounts(2)).await, Ok(Outcome::Settled));
+    balances(&store, 2, 0).await;
+    let mut admin = server.client().get_connection().unwrap();
+    let clients: String = redis::cmd("CLIENT").arg("LIST").query(&mut admin).unwrap();
+    assert_eq!(clients.lines().count(), 2, "one store and one inspector");
+}

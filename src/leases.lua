@@ -19,7 +19,7 @@ local function published(p)
     if raw == "!" then return nil,true end
     if raw then
         local plan = cjson.decode(raw)
-        if plan.closed then return plan.plan,true end
+        if plan.closed then return plan.plan,true,plan.finalizing end
         return plan,false
     end
 end
@@ -136,11 +136,21 @@ local function retireGrant(name)
     redis.call('ZREM',cleanup,'g:'..name)
     return true
 end
-if op == 'create_grant' or op == 'close_allowance' or op == 'retire_allowance' then
+if op == 'create_grant' or op == 'finalize_grant' or op == 'close_allowance' or op == 'retire_allowance' then
     local p = cjson.decode(payload)[1]
-    local plan, closed = published(p)
+    local plan, closed, finalizing = published(p)
     if not allowance(p) or (plan and (p[5] ~= plan[5] or p[6] ~= plan[6])) then
         return {'incompatible',0,0}
+    end
+    if op == 'finalize_grant' then
+        if p[5] ~= 'grant' then return {'incompatible',0,0} end
+        if not plan or (closed and not finalizing) then return {'closed',0,0} end
+        local b = balance(plan)
+        -- Only ordinary closure schedules a grant for automatic retirement.
+        if not closed then
+            redis.call('HSET',configs,p[1],cjson.encode({closed=true,finalizing=true,plan=plan}))
+        end
+        return {'balance',b.spent,b.held}
     end
     if op == 'create_grant' then
         if p[5] ~= 'grant' then return {'incompatible',0,0} end
@@ -245,8 +255,8 @@ local function forget(key,payers)
             if allowance(p) and redis.call('HINCRBY',refs,p[1],-1) == 0 then
                 redis.call('HDEL',refs,p[1])
                 if p[5] == 'grant' and now >= p[6] then
-                    local _,closed = published(p)
-                    if closed then retireGrant(p[1]) end
+                    local _,closed,finalizing = published(p)
+                    if closed and not finalizing then retireGrant(p[1]) end
                 end
             end
         end

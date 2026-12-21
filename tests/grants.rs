@@ -1,7 +1,7 @@
 //! Exercise the same creation, closure and cleanup boundaries on both stores.
 use calcugator::{
-    Bucket, BucketConfig, Charge, Error, MemoryClient, MemoryStore, Policy, QuotaAdmin, QuotaStore,
-    Recovery,
+    Bucket, BucketConfig, Charge, Error, GrantSettlement, MemoryClient, MemoryStore, Policy,
+    QuotaAdmin, QuotaStore, Recovery,
     leases::{Outcome, Request, ReservationId, Status},
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
@@ -55,6 +55,16 @@ async fn abandon<S: QuotaStore<Session> + QuotaAdmin<Session>>(store: &S, start:
 }
 
 async fn trace<S: QuotaStore<Session> + QuotaAdmin<Session>>(
+    store: &S,
+    start: u64,
+    mut tick: impl AsyncFnMut(u64),
+    available: impl AsyncFn(Session) -> u64,
+) {
+    lifecycle(store, start, &mut tick, available).await;
+    precision_boundary(store, start, tick).await;
+}
+
+async fn lifecycle<S: QuotaStore<Session> + QuotaAdmin<Session>>(
     store: &S,
     start: u64,
     mut tick: impl AsyncFnMut(u64),
@@ -162,6 +172,30 @@ async fn trace<S: QuotaStore<Session> + QuotaAdmin<Session>>(
     store.close_allowance(key).await.unwrap();
 }
 
+async fn precision_boundary<S: QuotaStore<Session> + QuotaAdmin<Session>>(
+    store: &S,
+    start: u64,
+    mut tick: impl AsyncFnMut(u64),
+) {
+    // Redis cjson preserves 14 significant digits. Both stores must reject
+    // the first unsupported deadline and retain the largest valid one.
+    assert_eq!(
+        store.create_grant(Session(7, 100_000_000_000_000)).await,
+        Err(Error::InvalidBucket)
+    );
+    let last = Session(7, 99_999_999_999_999);
+    store.create_grant(last).await.unwrap();
+    store.create_grant(last).await.unwrap();
+    store.close_allowance(last).await.unwrap();
+    tick(last.1 - start - 1).await;
+    assert!(!store.retire_allowance(&last).await.unwrap());
+
+    tick(last.1 - start).await;
+    drain(store).await;
+    assert!(store.retire_allowance(&last).await.unwrap());
+    assert_eq!(store.create_grant(last).await, Err(Error::AllowanceClosed));
+}
+
 #[tokio::test]
 async fn memory_grants() {
     let store = MemoryStore::default();
@@ -176,6 +210,35 @@ async fn memory_grants() {
         async |key| store.usage(&key).unwrap().available(),
     )
     .await;
+}
+
+#[tokio::test]
+async fn local_finalization_retains_expired_debits() {
+    let client = MemoryClient::manual(|_| Charge::Meter(0));
+    let key = Session(1, 10);
+    client.create_grant(key).unwrap();
+    let hold = client
+        .reserve(BTreeMap::from([(key, 2)]), [2])
+        .await
+        .unwrap();
+    assert_eq!(
+        QuotaAdmin::finalize_grant(&client, &key).await,
+        Ok(GrantSettlement::Draining { spent: 0, held: 2 })
+    );
+    client.close_allowance(key).unwrap();
+    client.advance(Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        client.finalize_grant(&key),
+        Ok(GrantSettlement::Final { spent: 2 })
+    );
+    drop(hold);
+    client.advance(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        client.finalize_grant(&key),
+        Ok(GrantSettlement::Final { spent: 2 })
+    );
+    assert!(client.retire_allowance(&key).unwrap());
+    assert_eq!(client.finalize_grant(&key), Err(Error::AllowanceClosed));
 }
 
 #[tokio::test]

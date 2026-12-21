@@ -3,7 +3,7 @@
 
 use crate::Error;
 use crate::ReserveError;
-use crate::{Bucket, BucketConfig, Buckets, MemoryHold};
+use crate::{Bucket, BucketConfig, Buckets, GrantSettlement, MemoryHold};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
@@ -371,6 +371,15 @@ impl<K: Bucket> MemoryStore<K> {
     /// Rejects other policies and unavailable accounting.
     pub fn close_allowance(&self, key: K) -> Result<(), Error> {
         self.lock()?.buckets.close_allowance(key)
+    }
+
+    /// Close a grant and retain its balance until explicit retirement.
+    /// See [`crate::QuotaAdmin::finalize_grant`] for the settlement sequence.
+    ///
+    /// # Errors
+    /// Rejects missing or ordinarily closed grants, invalid keys and backend failures.
+    pub fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        self.lock()?.buckets.finalize_grant(key)
     }
 
     /// Retire a closed allowance. Sweep and retry if receipts still exist.

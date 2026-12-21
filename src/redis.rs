@@ -1,18 +1,18 @@
 //! Optional Redis backend. Use a dedicated namespace on one writable primary.
 mod client;
+mod connection;
 pub use client::{RedisClient, SettlementTiming};
 
 use crate::{
-    Bucket, BucketConfig, Capabilities, Charge, Error, Recovery, ReserveError,
+    Bucket, BucketConfig, Capabilities, Charge, Error, GrantSettlement, Recovery, ReserveError,
     leases::{Outcome, QuotaStore, REPLAY_WINDOW, Request, ReservationId, Status},
 };
-use redis::{Client, Script, aio::MultiplexedConnection};
+use redis::{Client, Script};
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
     time::Duration,
 };
-use tokio::sync::Mutex;
 
 /// Canonical payer identity, unique across all bucket types in a namespace.
 pub trait RedisKey: Bucket {
@@ -23,7 +23,7 @@ pub trait RedisKey: Bucket {
 /// All operations run in a single Redis script in the namespace's hash slot.
 pub struct RedisStore {
     client: Client,
-    connection: Mutex<Option<MultiplexedConnection>>,
+    connections: connection::Connections,
     script: Script,
     prefix: String,
     telemetry: crate::Telemetry,
@@ -54,7 +54,7 @@ impl RedisStore {
         }
         Ok(Self {
             client: Client::open(url).map_err(|_| Error::Backend)?,
-            connection: Mutex::new(None),
+            connections: connection::Connections::default(),
             script: Script::new(include_str!("leases.lua")),
             telemetry: crate::Telemetry::default(),
             prefix: format!("calcugator:{{{namespace}}}:v1"),
@@ -109,20 +109,15 @@ impl RedisStore {
     }
 
     async fn execute<T: redis::FromRedisValue>(&self, args: [&str; 6]) -> Result<T, Error> {
-        let mut connection = {
-            let mut slot = self.connection.lock().await;
-            if let Some(conn) = slot.as_ref() {
-                conn.clone()
-            } else {
-                let conn = self
-                    .client
+        let (generation, mut connection) = self
+            .connections
+            .acquire(async || {
+                self.client
                     .get_multiplexed_async_connection()
                     .await
-                    .map_err(|error| Self::classify(&error))?;
-                *slot = Some(conn.clone());
-                conn
-            }
-        };
+                    .map_err(|error| Self::classify(&error))
+            })
+            .await?;
         let mut call = self.script.prepare_invoke();
         for suffix in [
             "buckets",
@@ -147,7 +142,7 @@ impl RedisStore {
             Err(error) => {
                 let failure = Self::classify(&error);
                 if matches!(failure, Error::Unavailable) {
-                    *self.connection.lock().await = None;
+                    self.connections.invalidate(&generation);
                 }
                 Err(failure)
             }
@@ -223,6 +218,27 @@ impl RedisStore {
             .as_str()
         {
             "closed" => Ok(()),
+            "incompatible" => Err(Error::InvalidBucket),
+            _ => Err(Error::Backend),
+        }
+    }
+
+    /// Close a grant and retain its balance until explicit retirement.
+    /// See [`crate::QuotaAdmin::finalize_grant`] for the settlement sequence.
+    ///
+    /// # Errors
+    /// Rejects missing or ordinarily closed grants, invalid keys and backend failures.
+    pub async fn finalize_grant<K: RedisKey + Sync>(
+        &self,
+        key: &K,
+    ) -> std::result::Result<GrantSettlement, Error> {
+        let payload = encode(&BTreeMap::from([(key.clone(), 0)]), &BTreeMap::new())?;
+        let (code, spent, held): (String, u64, u64) = self
+            .invoke(["finalize_grant", "", "", "", &payload, ""])
+            .await?;
+        match code.as_str() {
+            "balance" => Ok(GrantSettlement::new(spent, held)),
+            "closed" => Err(Error::AllowanceClosed),
             "incompatible" => Err(Error::InvalidBucket),
             _ => Err(Error::Backend),
         }
@@ -467,6 +483,10 @@ impl<K: RedisKey + Send + Sync> crate::QuotaAdmin<K> for RedisStore {
 
     async fn close_allowance(&self, key: K) -> Result<(), Error> {
         self.close_allowance(key).await
+    }
+
+    async fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        self.finalize_grant(key).await
     }
 
     async fn retire_allowance(&self, key: &K) -> Result<bool, Error> {

@@ -351,6 +351,23 @@ class Store:
             "incompatible": "invalid_bucket",
         }[code]
 
+    def finalize_grant(self, name: str) -> Result:
+        """Close admission and retain the grant until explicit retirement."""
+        code, spent, held = self._call(
+            "finalize_grant", payload=compact([self.defaults[name]])
+        )
+        match code:
+            case "balance" if held == 0:
+                return {"state": "final", "spent": spent}
+            case "balance":
+                return {"state": "draining", "spent": spent, "held": held}
+            case "closed":
+                return "allowance_closed"
+            case "incompatible":
+                return "invalid_bucket"
+            case _:
+                raise RuntimeError(code)
+
     def grant(self, action: str, name: str) -> str:
         op = {
             "create": "create_grant",

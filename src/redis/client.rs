@@ -1,7 +1,7 @@
 use super::{RedisKey, RedisStore};
 use crate::{
-    BucketConfig, Capabilities, Charge, Error, Lease, QuotaAdmin, QuotaClient, Reservation,
-    ReserveError,
+    BucketConfig, Capabilities, Charge, Error, GrantSettlement, Lease, QuotaAdmin, QuotaClient,
+    Reservation, ReserveError,
     client::MARGIN,
     leases::{Outcome, Request, ReservationId},
 };
@@ -174,6 +174,15 @@ impl<K: RedisKey + Send + Sync + 'static> RedisClient<K> {
         self.store.close_allowance(key).await
     }
 
+    /// Close a grant and retain its balance until explicit retirement.
+    /// See [`crate::QuotaAdmin::finalize_grant`] for the settlement sequence.
+    ///
+    /// # Errors
+    /// Rejects missing or ordinarily closed grants, invalid keys and backend failures.
+    pub async fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        self.store.finalize_grant(key).await
+    }
+
     /// Remove a closed allowance's accounting once all receipts have been swept.
     ///
     /// # Errors
@@ -313,6 +322,10 @@ impl<K: RedisKey + Send + Sync + 'static> QuotaAdmin<K> for RedisClient<K> {
 
     async fn close_allowance(&self, key: K) -> Result<(), Error> {
         self.close_allowance(key).await
+    }
+
+    async fn finalize_grant(&self, key: &K) -> std::result::Result<GrantSettlement, Error> {
+        self.finalize_grant(key).await
     }
 
     async fn retire_allowance(&self, key: &K) -> Result<bool, Error> {
