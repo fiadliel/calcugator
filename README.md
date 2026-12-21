@@ -1,8 +1,12 @@
 # Calcugator
 
-Calcugator is an experimental Rust library for enforcing quotas in API
-servers, agent runtimes, and job workers. Use it when several requests
-share a budget and you only know the actual cost after the work finishes.
+Calcugator helps **Rust and Python** applications enforce quotas in API
+servers, agent runtimes, and job workers. Use it when requests share a
+budget and you only know the actual cost after the work finishes.
+
+The experimental Rust library works in memory or with Redis. The
+[Python example](examples/python/README.md) uses Redis and runs without
+Rust. Both languages can share the same budgets in Redis.
 
 For example, an AI agent needs up to 5 credits from both a customer's
 monthly allowance and a session budget, plus one slot at a model provider.
@@ -15,6 +19,18 @@ charges 3 to each budget and releases the slot at settlement. If you lose
 the response, the call costs the full 5.
 
 ## Try it locally
+
+### Python with Redis
+
+Follow the [Python setup and demo](examples/python/README.md#run-the-demo)
+with a local Redis instance and mise. The demo reserves 5 credits and one
+provider slot, charges 3 credits, and releases the slot.
+
+The Python example uses the Lua script in this checkout. There's no
+published Python package. Your application handles settlement and
+[periodic cleanup](examples/python/README.md#integration-limits).
+
+### Rust with an in-memory store
 
 With Rust 1.100 or later, run the agent session example from the repository
 root. It uses an in-memory store and a simulated provider. You don't need
@@ -35,8 +51,13 @@ The crate is unpublished, so the tutorial uses a local path dependency.
 
 | Where you enforce quotas | What to use |
 | --- | --- |
-| One process | Share a `MemoryClient` across requests. Balances disappear on restart. |
-| Several processes or servers | Enable the `redis` feature. Use Tokio, a writable Redis primary, and an independent [cleanup task](docs/reference/quota.md#redis-sweeper). Review the [Redis requirements](docs/reference/quota.md#redis-requirements) before deployment. |
+| One Rust process | Share a `MemoryClient` across requests. Balances disappear on restart. |
+| Rust with Redis | Enable the `redis` feature, use Tokio, and run an independent [cleanup task](docs/how-to/sweep.md). |
+| Python with Redis | Use the synchronous [Python store](examples/python/quota.py) with redis-py. Call `store.settle` explicitly and schedule regular sweeps. |
+
+For Redis, use a writable primary and review the [deployment requirements](docs/reference/quota.md#redis-requirements).
+If Rust and Python share a namespace, follow the [Redis protocol](docs/reference/redis-protocol.md)
+so both clients agree on payer names, ordering, and policies.
 
 If a separate ledger owns the funds, use a [session grant](docs/how-to/ledger.md)
 to limit spending and reconcile the final charge with the ledger.
