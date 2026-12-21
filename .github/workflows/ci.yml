@@ -21,7 +21,7 @@ jobs:
       - run: >-
           cargo +1.100.0 test --locked --all-features --lib --test leases --test redis
           --test shadow --test conformance --test grants --test agent_sessions --test policies --test revisions --test sliding
-          -- --include-ignored
+          -- --include-ignored --skip sampling_pressure
       - run: cargo +1.100.0 test --locked --all-features --doc
       - uses: actions/setup-python@v6
         with:

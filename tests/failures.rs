@@ -660,3 +660,6 @@ async fn renewal_honors_the_remote_clock_and_terminal_outcomes() {
     assert_eq!(store.sweep(ONE).await, Ok(1));
     balances(&store, 5, 0).await;
 }
+
+#[path = "failures/pressure.rs"]
+mod pressure;

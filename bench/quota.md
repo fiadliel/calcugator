@@ -213,9 +213,10 @@ the allocation counter covers the entire test process.
 ```sh
 CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
   cargo test --release --locked -p calcugator --all-features \
-  --test grant_churn -- --ignored --nocapture --test-threads=1
+  --test grant_churn -- --ignored --skip rotating_payers --nocapture --test-threads=1
 ```
 
+For token bucket churn, see [rotating payers](pressure.md#measure-shadow-coverage-and-payer-churn).
 For Memory alone, append `memory_churn` to the command. The probe sweeps
 in batches of 256 until caught up before admitting each group. It samples
 storage after each group and at three more ticks after admissions stop.

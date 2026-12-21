@@ -271,3 +271,85 @@ fn live_denial_and_full_queue_add_no_key_clones_for_static_requests() {
     assert_eq!(count(&*live, 1), count(&client, 1));
     assert_eq!(next(&events).reason, Some("queue_full"));
 }
+
+#[test]
+#[ignore = "release shadow saturation probe"]
+fn sampling_pressure() {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
+
+    const CALLS: usize = 100_000;
+    fn run(client: &impl QuotaClient<Key>, mode: &str) {
+        let mut times = Vec::with_capacity(CALLS);
+        for i in 0..CALLS {
+            let amount = 1 + u64::try_from(i % 2).unwrap();
+            let start = Instant::now();
+            let hold = block_on(client.reserve_one(Key(amount + 1), amount)).unwrap();
+            times.push(start.elapsed());
+            hold.dispatch([amount]).unwrap().finish([0]).unwrap();
+        }
+        times.sort_unstable();
+        let ns = [50, 95, 99].map(|p| times[(p * CALLS).div_ceil(100) - 1].as_nanos());
+        println!("{mode}: {CALLS} admissions p50/95/99 ns {ns:?}");
+    }
+
+    let live = Arc::new(MemoryClient::new(|_: &Key| Charge::Meter(0)));
+    run(&*live, "direct");
+    for (mode, capacity, delayed) in [
+        ("buffered", CALLS * 2, false),
+        ("bounded", 256, false),
+        ("slow", 256, true),
+    ] {
+        let (events, rx) = Telemetry::channel(size(CALLS));
+        // Independent oracle for the mix that actually reached the worker.
+        let mapped = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let seen = mapped.clone();
+        let client = ShadowClient::new(
+            live.clone(),
+            MemoryClient::new(|_| Charge::Meter(0)),
+            move |key, _| {
+                let index = usize::from(key.0 == 3);
+                seen[index].fetch_add(1, Ordering::Relaxed);
+                if delayed {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                (Key(1), None)
+            },
+            size(capacity),
+            events.clone(),
+        )
+        .unwrap();
+        run(&client, mode);
+        drop(client);
+        let mut allowed = 0;
+        let mut denied = 0;
+        let mut skipped = 0;
+        for _ in 0..CALLS {
+            let event = next(&rx);
+            match (event.name, event.reason) {
+                ("shadow_allowed", None) => allowed += 1,
+                ("shadow_denied", Some("reduce_request")) => denied += 1,
+                ("shadow_skipped", Some("queue_full")) => skipped += 1,
+                _ => panic!("{event:?}"),
+            }
+        }
+        assert_eq!(events.dropped(), 0);
+        drop(events);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert_eq!(allowed, mapped[0].load(Ordering::Relaxed));
+        assert_eq!(denied, mapped[1].load(Ordering::Relaxed));
+        assert_eq!(allowed + denied + skipped, CALLS);
+        if capacity == CALLS * 2 {
+            assert_eq!((allowed, denied), (CALLS / 2, CALLS / 2));
+        }
+        for key in [Key(2), Key(3)] {
+            assert_eq!(live.usage(&key).unwrap().available(), key.0);
+        }
+        println!("{mode}: allowed {allowed}, denied {denied}, skipped {skipped}");
+    }
+}

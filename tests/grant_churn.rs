@@ -254,3 +254,64 @@ mod remote {
         }
     }
 }
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Visitor(usize);
+
+impl Bucket for Visitor {
+    fn policy(&self) -> Policy {
+        Policy::TokenBucket {
+            capacity: 1,
+            refill_per_sec: 1,
+        }
+    }
+}
+
+#[test]
+#[ignore = "release storage probe, requires --test-threads=1"]
+fn rotating_payers() {
+    use calcugator::{Charge, MemoryClient};
+    const ROUNDS: usize = 20;
+    futures::executor::block_on(async {
+        let client = MemoryClient::manual(|_| Charge::Meter(0));
+        let mut samples = Vec::with_capacity(COHORT * ROUNDS);
+        let mut retained = [0; ROUNDS];
+        let region = Region::new(ALLOCATOR);
+        let bytes = || {
+            let stats = region.change();
+            stats.bytes_allocated - stats.bytes_deallocated
+        };
+        for (round, checkpoint) in retained.iter_mut().enumerate() {
+            client.advance(Duration::from_secs(1)).unwrap();
+            for offset in 0..COHORT {
+                let key = Visitor(round * COHORT + offset);
+                let before = Instant::now();
+                let hold = client.reserve_one(key, 1).await.unwrap();
+                samples.push(before.elapsed());
+                hold.dispatch([1]).unwrap();
+            }
+            *checkpoint = bytes();
+            assert_eq!(
+                client.usage(&Visitor(round * COHORT)).unwrap().available(),
+                0
+            );
+        }
+        // Elapsed time makes every payer eligible, but cleanup has a per-call budget.
+        client.advance(Duration::from_secs(1)).unwrap();
+        let idle = bytes();
+        assert_eq!(client.usage(&Visitor(0)).unwrap().available(), 1);
+        for _ in 0..COHORT {
+            drop(client.reserve_one(Visitor(usize::MAX), 1).await.unwrap());
+        }
+        let drained = bytes();
+        assert!(drained < 65_536, "retained {drained} bytes after cleanup");
+        assert!(
+            retained[ROUNDS - 1] < retained[0] * 2,
+            "growth: {retained:?}"
+        );
+        println!("rotating payers: retained bytes {retained:?}, idle {idle}, drained {drained}");
+        samples.sort_unstable();
+        let ns = [50, 95, 99].map(|p| samples[(samples.len() * p).div_ceil(100) - 1].as_nanos());
+        println!("{} admissions p50/95/99 ns {ns:?}", samples.len());
+    });
+}
