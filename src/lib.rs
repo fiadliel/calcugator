@@ -16,11 +16,16 @@
 //! Attach [`Telemetry`] for bounded, best-effort observations.
 //! Use [`QuotaAdmin`] to publish plans and manage session grants. For direct
 //! control over replay and settlement, see the [`leases`] protocol.
+//!
+//! The optional `postgres` feature provides `postgres::PostgresStore` for static
+//! allowances and concurrency slots through [`QuotaStore`] and [`QuotaReporter`].
 #![cfg_attr(doctest, doc = include_str!("../docs/tutorials/first-reservation.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/how-to/renew.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/how-to/reserve.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/reference/quota.md"))]
 #![cfg_attr(doctest, doc = include_str!("../docs/how-to/telemetry.md"))]
+#![cfg_attr(all(doctest, feature = "postgres"), doc = include_str!("../docs/reference/postgres.md"))]
+#![cfg_attr(all(doctest, feature = "postgres"), doc = include_str!("../docs/how-to/overload.md"))]
 #![cfg_attr(all(doctest, feature = "redis"), doc = include_str!("../docs/how-to/sweep.md"))]
 #![cfg_attr(all(doctest, feature = "shadow"), doc = include_str!("../docs/how-to/shadow.md"))]
 
@@ -45,6 +50,8 @@ pub mod leases;
 pub mod telemetry;
 pub use leases::reservation::{Charge, Dispatch, RenewalError, Reservation};
 pub use telemetry::Telemetry;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 #[cfg(feature = "redis")]
 pub mod redis;
 

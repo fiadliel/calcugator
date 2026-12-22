@@ -135,6 +135,13 @@ pub async fn calcugator::leases::MemoryStore<K>::reserve(&self, &calcugator::lea
 pub async fn calcugator::leases::MemoryStore<K>::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::settle_actual(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::postgres::PostgresKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::postgres::PostgresStore
+pub fn calcugator::postgres::PostgresStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::postgres::PostgresStore::renew(&self, &calcugator::leases::Request<K>, core::time::Duration) -> core::result::Result<calcugator::leases::Status, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::postgres::PostgresStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::settle_actual(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::redis::RedisStore
 pub fn calcugator::redis::RedisStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
 pub async fn calcugator::redis::RedisStore::renew(&self, &calcugator::leases::Request<K>, core::time::Duration) -> core::result::Result<calcugator::leases::Status, calcugator::Error>
@@ -191,6 +198,28 @@ impl core::fmt::Debug for calcugator::load::StoreLoad
 pub fn calcugator::load::StoreLoad::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Copy for calcugator::load::StoreLoad
 impl core::marker::StructuralPartialEq for calcugator::load::StoreLoad
+pub mod calcugator::postgres
+pub struct calcugator::postgres::PostgresStore
+impl calcugator::postgres::PostgresStore
+pub async fn calcugator::postgres::PostgresStore::consume<K: calcugator::postgres::PostgresKey + core::marker::Sync>(&self, calcugator::leases::ReservationId, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<(), calcugator::ReserveError<K>>
+pub async fn calcugator::postgres::PostgresStore::issue(&self, u128) -> core::result::Result<calcugator::leases::ReservationId, calcugator::Error>
+pub fn calcugator::postgres::PostgresStore::load(&self) -> core::option::Option<calcugator::load::StoreLoad>
+pub fn calcugator::postgres::PostgresStore::new(diesel_async::pooled_connection::bb8::Pool<diesel_async::pg::AsyncPgConnection>) -> Self
+pub async fn calcugator::postgres::PostgresStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::usage<K: calcugator::postgres::PostgresKey + core::marker::Send + core::marker::Sync>(&self, &K) -> core::result::Result<calcugator::Usage, calcugator::Error>
+pub fn calcugator::postgres::PostgresStore::with_limits(self, calcugator::load::StoreLimits) -> core::result::Result<Self, calcugator::Error>
+impl<K: calcugator::postgres::PostgresKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::postgres::PostgresStore
+pub async fn calcugator::postgres::PostgresStore::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::postgres::PostgresKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::postgres::PostgresStore
+pub fn calcugator::postgres::PostgresStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::postgres::PostgresStore::renew(&self, &calcugator::leases::Request<K>, core::time::Duration) -> core::result::Result<calcugator::leases::Status, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::postgres::PostgresStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::settle_actual(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+pub const calcugator::postgres::SCHEMA: &str
+pub trait calcugator::postgres::PostgresKey: calcugator::Bucket
+pub fn calcugator::postgres::PostgresKey::postgres_key(&self) -> alloc::borrow::Cow<'_, str>
 pub mod calcugator::redis
 pub struct calcugator::redis::RedisClient<K>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync + 'static> calcugator::redis::RedisClient<K>
@@ -826,6 +855,8 @@ impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator
 pub async fn calcugator::MemoryClient<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
 impl<K: calcugator::Bucket + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::leases::MemoryStore<K>
 pub async fn calcugator::leases::MemoryStore<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
+impl<K: calcugator::postgres::PostgresKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::postgres::PostgresStore
+pub async fn calcugator::postgres::PostgresStore::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisClient<K>
 pub async fn calcugator::redis::RedisClient<K>::report(&self, &[K]) -> core::result::Result<calcugator::QuotaReport<K>, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::QuotaReporter<K> for calcugator::redis::RedisStore
@@ -844,6 +875,13 @@ pub async fn calcugator::leases::MemoryStore<K>::reserve(&self, &calcugator::lea
 pub async fn calcugator::leases::MemoryStore<K>::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::settle_actual(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
 pub async fn calcugator::leases::MemoryStore<K>::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
+impl<K: calcugator::postgres::PostgresKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::postgres::PostgresStore
+pub fn calcugator::postgres::PostgresStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
+pub async fn calcugator::postgres::PostgresStore::renew(&self, &calcugator::leases::Request<K>, core::time::Duration) -> core::result::Result<calcugator::leases::Status, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::reserve(&self, &calcugator::leases::Request<K>) -> core::result::Result<calcugator::leases::Status, calcugator::ReserveError<K>>
+pub async fn calcugator::postgres::PostgresStore::settle(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::settle_actual(&self, &calcugator::leases::Request<K>, &alloc::collections::btree::map::BTreeMap<K, u64>) -> core::result::Result<calcugator::leases::Outcome, calcugator::Error>
+pub async fn calcugator::postgres::PostgresStore::sweep(&self, core::num::nonzero::NonZeroUsize) -> core::result::Result<usize, calcugator::Error>
 impl<K: calcugator::redis::RedisKey + core::marker::Send + core::marker::Sync> calcugator::leases::QuotaStore<K> for calcugator::redis::RedisStore
 pub fn calcugator::redis::RedisStore::local_remaining(&self, calcugator::leases::ReservationId) -> core::option::Option<core::time::Duration>
 pub async fn calcugator::redis::RedisStore::renew(&self, &calcugator::leases::Request<K>, core::time::Duration) -> core::result::Result<calcugator::leases::Status, calcugator::Error>
