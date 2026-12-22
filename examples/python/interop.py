@@ -39,5 +39,73 @@ def exchange(namespace: str, issued_ms: int) -> None:
             raise RuntimeError("Could not renew Python reservation")
 
 
+def calendar_exchange(namespace: str, issued_ms: int, phase: str, offset: int) -> None:
+    # Simulate different timezone rules without relying on the host's tzdb.
+    boundary = issued_ms // 1000 + 1
+    midnight = boundary + offset
+    with Redis.from_url(
+        os.environ["CALCUGATOR_TEST_REDIS_URL"], decode_responses=True
+    ) as client:
+        store = Store(
+            client,
+            namespace,
+            {"calendar": {"scheduled": {"capacity": 1, "schedule": 42}}},
+        )
+        amounts = {"calendar": 1}
+        old = store.request(amounts, 30_000, issued_ms=issued_ms, nonce=1)
+        active = store.request(amounts, 30_000, issued_ms=boundary * 1000, nonce=2)
+
+        def publish(day: int) -> str:
+            start = midnight + (day - 2) * 86400
+            return store.publish_schedule(
+                42,
+                period_id=day,
+                period="day",
+                timezone="Europe/Copenhagen",
+                tzdb_version="python",
+                starts_at=start,
+                ends_at=start + 86400,
+            )
+
+        if phase == "before":
+            assert publish(1) == "published"
+            assert publish(2) == "invalid_bucket"
+            assert store.reserve(old) == {"open_ms": 30000}
+            assert store.reserve(store.request(amounts, 30000, nonce=3)) == {
+                "denied": "retry_after",
+                "payer": "calendar",
+                "seconds": 1,
+            }
+            assert (
+                store.report(["calendar"])["payers"]["calendar"]["reset_at_ms"]
+                == boundary * 1000
+            )
+        elif phase == "rollover":
+            assert publish(1) == "schedule_unavailable"
+            assert store.reserve(active) == "schedule_unavailable"
+            assert publish(2) == "published"
+            assert store.reserve(active) == {"open_ms": 30000}
+            assert store.reserve(old) == {"open_ms": 29000}
+            assert store.settle(old, {"calendar": 0}) == "settled"
+        elif phase == "after":
+            assert publish(1) == "revision_conflict"
+            assert store.reserve(active) == "settled"
+            assert store.usage("calendar") == {
+                "capacity": 1,
+                "spent": 1,
+                "held": 0,
+                "free": 0,
+            }
+            assert (
+                store.report(["calendar"])["payers"]["calendar"]["reset_at_ms"]
+                == (midnight + 86400) * 1000
+            )
+        else:
+            raise ValueError(phase)
+
+
 if __name__ == "__main__":
-    exchange(sys.argv[1], int(sys.argv[2]))
+    if len(sys.argv) == 3:
+        exchange(sys.argv[1], int(sys.argv[2]))
+    else:
+        calendar_exchange(sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4]))

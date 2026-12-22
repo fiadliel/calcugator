@@ -6,12 +6,14 @@ import secrets
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from threading import Barrier
 from typing import Any
 
 import pytest
 from redis import Redis
 
+from calendar_windows import Calendar, calendar_window
 from quota import ROOT, Plan, Request, Store
 from telemetry import OpenTelemetryMetrics, Telemetry
 
@@ -236,3 +238,86 @@ def test_sweep_backlog(client: Redis) -> None:
     assert store.sweep_backlog()["oldest_cleanup_lag_ms"] == 0
     assert store.sweep(1) == 1
     assert store.sweep_backlog()["oldest_cleanup_lag_ms"] is None
+
+
+def test_calendar_vectors() -> None:
+    for day, period, zone, pid, start, end in json.loads(
+        (ROOT / "spec/calendar.json").read_text()
+    ):
+        assert calendar_window(date.fromisoformat(day), period, zone) == (
+            pid,
+            start,
+            end,
+        )
+
+
+def test_calendar_windows() -> None:
+    zone = "Europe/Copenhagen"
+    for day, hours in [(date(2026, 3, 29), 23), (date(2026, 10, 25), 25)]:
+        _, start, end = calendar_window(day, "day", zone)
+        assert end - start == hours * 3600
+    assert calendar_window(date(2024, 12, 30), "week", zone)[0] == 202501
+    assert calendar_window(date(2024, 2, 29), "month", zone)[0] == 202402
+    assert calendar_window(date(2024, 2, 29), "year", zone)[0] == 2024
+    with pytest.raises(ValueError, match="Skipped"):
+        calendar_window(date(2011, 12, 30), "day", "Pacific/Apia")
+
+
+def test_scheduled(client: Redis) -> None:
+    namespace = f"python_{secrets.token_hex(16)}"
+    store = Store(
+        client, namespace, {"tenant": {"scheduled": {"capacity": 1, "schedule": 42}}}
+    )
+    clock = f"calcugator:{{{namespace}}}:v1:clock"
+    start = store.time() // 1000 + 60
+    client.set(clock, start * 1000)
+    first = store.request({"tenant": 1}, 30000)
+    assert store.reserve(first) == "schedule_unavailable"
+
+    def publish(pid: int, begin: int, end: int) -> str:
+        return store.publish_schedule(
+            42,
+            period_id=pid,
+            period="day",
+            timezone="Europe/Copenhagen",
+            tzdb_version="example",
+            starts_at=begin,
+            ends_at=end,
+        )
+
+    assert publish(20260328, start - 86400, start + 5) == "published"
+    assert "open_ms" in store.reserve(first)
+    assert publish(20260328, start - 86400, start + 3605) == "published"
+    current = store.schedule(42)
+    assert current and current["ends_at"] == start + 5
+    client.set(clock, (start + 5) * 1000)
+    assert publish(20260329, start + 3605, start + 86405) == "published"
+    assert "open_ms" in store.reserve(store.request({"tenant": 1}, 30000))
+    assert store.settle(first, {"tenant": 0}) == "settled"
+    assert store.usage("tenant") == {"capacity": 1, "spent": 0, "held": 1, "free": 0}
+
+
+def test_calendar_on_demand(client: Redis) -> None:
+    namespace = f"autocal_{secrets.token_hex(16)}"
+    calendar = Calendar("day", "UTC", "test")
+    store = Store(
+        client,
+        namespace,
+        {"tenant": {"scheduled": {"capacity": 1, "schedule": 42}}},
+        calendars={42: calendar},
+    )
+    clock = f"calcugator:{{{namespace}}}:v1:clock"
+    _, _, end = calendar.proposal(store.time() // 1000 + 300, None)
+    client.set(clock, (end - 1) * 1000)
+    first = store.request({"tenant": 1}, 30000)
+    assert store.reserve(first) == {"open_ms": 30000}
+    current = store.schedule(42)
+    assert current and current["ends_at"] == end
+    client.set(clock, end * 1000)
+    assert store.reserve(first) == {"open_ms": 29000}
+    assert store.schedule(42) == current
+    assert store.reserve(store.request({"tenant": 1}, 30000)) == {"open_ms": 30000}
+    new = store.schedule(42)
+    assert new and new["starts_at"] == end
+    assert store.settle(first, {"tenant": 0}) == "settled"
+    assert store.usage("tenant") == {"capacity": 1, "spent": 0, "held": 1, "free": 0}

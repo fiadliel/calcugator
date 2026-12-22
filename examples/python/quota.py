@@ -11,11 +11,21 @@ from typing import Any, TypedDict
 
 from redis import Redis, exceptions
 
+from calendar_windows import Calendar
 from telemetry import Event, Telemetry
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = (ROOT / "src/leases.lua").read_text(encoding="utf-8")
-SUFFIXES = ("buckets", "records", "deadlines", "clock", "cleanup", "configs", "refs")
+SUFFIXES = (
+    "buckets",
+    "records",
+    "deadlines",
+    "clock",
+    "cleanup",
+    "configs",
+    "refs",
+    "schedules",
+)
 MAX_UNITS = 2**32 - 1
 type Rule = dict[str, int | dict[str, int]]
 type Result = str | dict[str, str | int]
@@ -60,6 +70,8 @@ def row(
         match kind:
             case "token":
                 rate = unsigned(fields["refill_per_sec"])
+            case "scheduled":
+                period = unsigned(fields["schedule"])
             case "grant":
                 period = unsigned(fields["create_before_ms"], 99_999_999_999_999)
             case "window" | "sliding":
@@ -155,12 +167,14 @@ class Store:
         payers: Mapping[str, Rule],
         *,
         telemetry: Telemetry | None = None,
+        calendars: Mapping[int, Calendar] | None = None,
     ):
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", namespace):
             raise ValueError("Invalid namespace")
         self.keys = [f"calcugator:{{{namespace}}}:v1:{suffix}" for suffix in SUFFIXES]
         self.script = client.register_script(SCRIPT)
         self.telemetry = telemetry
+        self.calendars = dict(calendars or {})
         self.defaults = {name: row(name, rule, 0) for name, rule in payers.items()}
 
     def _call(
@@ -292,12 +306,46 @@ class Store:
             self.telemetry._emit(Event("settlement_rejected", "settle", reason=result))
         return result
 
+    def _reserve_with_calendars(self, request: Request) -> list[Any]:
+        args = request.arguments()
+        reply = self._call("reserve", *args)
+        attempted: set[int] = set()
+        while reply[0] == "schedule_unavailable":
+            _, now, index = reply
+            schedule = json.loads(request.payload)[index - 1][5]
+            calendar = self.calendars.get(schedule)
+            if calendar is None or schedule in attempted:
+                break
+            attempted.add(schedule)
+            old = self.schedule(schedule)
+            if old is None or old["ends_at"] <= now:
+                pid, start, end = calendar.proposal(
+                    now, old["period_id"] if old else None
+                )
+                result = self.publish_schedule(
+                    schedule,
+                    period_id=pid,
+                    period=calendar.period,
+                    timezone=calendar.timezone,
+                    tzdb_version=calendar.tzdb_version,
+                    starts_at=max(0, start),
+                    ends_at=end,
+                    tolerance_secs=calendar.tolerance_secs,
+                )
+                if result not in ("published", "revision_conflict"):
+                    return [result, 0, 0]
+            reply = self._call("reserve", *args)
+        return reply
+
     def _apply(self, request: Request, op: str, report: str) -> Result:
         if type(request.ttl_ms) is not int or not 1 <= request.ttl_ms <= MAX_UNITS:
             return "invalid_duration"
         if not request.maxima:
             return "invalid_bucket"
-        code, value, index = self._call(op, *request.arguments(), report)
+        if op == "reserve" and self.calendars:
+            code, value, index = self._reserve_with_calendars(request)
+        else:
+            code, value, index = self._call(op, *request.arguments(), report)
         if code == "reserved" and self.telemetry is not None:
             self.telemetry._emit(Event("reserved", "reserve"))
             code = "open"
@@ -313,6 +361,8 @@ class Store:
             "expired",
             "conflict",
             "unknown",
+            "schedule_unavailable",
+            "invalid_bucket",
             "invalid_duration",
             "balance_overflow",
         ):
@@ -373,6 +423,54 @@ class Store:
                 }
             case _:
                 raise RuntimeError(code)
+
+    def schedule(self, schedule: int) -> dict[str, Any] | None:
+        """Read the winning publisher's window, even after expiry."""
+        _, raw, _ = self._call("read_schedule", str(unsigned(schedule)))
+        if not raw:
+            return None
+        fields = (
+            "period_id",
+            "period",
+            "timezone",
+            "tzdb_version",
+            "starts_at",
+            "ends_at",
+            "tolerance_secs",
+        )
+        return dict(zip(fields, json.loads(raw), strict=True))
+
+    def publish_schedule(
+        self,
+        schedule: int,
+        *,
+        period_id: int,
+        timezone: str,
+        tzdb_version: str,
+        period: str,
+        starts_at: int,
+        ends_at: int,
+        tolerance_secs: int = 7200,
+    ) -> str:
+        """Propose a logical period with UTC Unix second boundaries."""
+        payload = compact(
+            [
+                unsigned(period_id),
+                period,
+                timezone,
+                tzdb_version,
+                unsigned(starts_at, 253_402_300_799),
+                unsigned(ends_at, 253_402_300_799),
+                unsigned(tolerance_secs),
+            ]
+        )
+        code, _, _ = self._call("schedule", str(unsigned(schedule)), payload=payload)
+        return {
+            "published": "published",
+            "revision": "revision_conflict",
+            "schedule_unavailable": "schedule_unavailable",
+            "incompatible": "invalid_bucket",
+        }[code]
 
     def publish(self, name: str, plan: Plan) -> str:
         code, _, _ = self._call(

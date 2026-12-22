@@ -88,6 +88,12 @@ and Python settles it. Python opens the second and Rust settles it.
 After both calls, the tenant has four credits left and the provider slot
 is free.
 
+In `calendar_across_languages`, Python places midnight one hour earlier
+or later than Rust. Rust publishes the first day and Python publishes the
+second. Both clients must observe the winning reset and the same remaining
+balance after replay and late settlement. The test supplies synthetic UTC
+offsets so the installed timezone database versions do not affect the result.
+
 ## Collect telemetry
 
 Use the [bounded event buffer](telemetry.py) to measure latency, denials,
@@ -108,3 +114,58 @@ for the optional OpenTelemetry adapter.
 - Follow the [Redis protocol](../../docs/reference/redis-protocol.md) and
   [deployment requirements](../../docs/reference/quota.md#redis-requirements)
   when adapting the example. There is no published Python package.
+
+## Publish a calendar window
+
+Use the same schedule ID across payers with the same calendar. Supply a
+local date in the intended period and identify the timezone data you used.
+
+```python
+from datetime import date
+from calendar_windows import calendar_window
+from quota import Store
+
+store = Store(
+    client, "billing", {"tenant": {"scheduled": {"capacity": 100, "schedule": 42}}}
+)
+zone = "Europe/Copenhagen"
+pid, start, end = calendar_window(date(2026, 3, 29), "day", zone)
+result = store.publish_schedule(
+    42,
+    period_id=pid,
+    period="day",
+    timezone=zone,
+    tzdb_version="example",
+    starts_at=start,
+    ends_at=end,
+    tolerance_secs=7200,
+)
+```
+
+This example assumes the store clock is in the specified day. For a successor
+whose midnight moved later, pass the successor date even if local time still
+shows the previous day. Inspect `store.schedule(42)` for the accepted window.
+See [rollover rules](../../docs/reference/quota.md#calendar-quotas).
+
+### Publish on demand
+
+Register a calendar on a trusted store to initialize and advance it during
+reservation. Supply the timezone data release used by your Python deployment.
+
+```python
+from calendar_windows import Calendar
+from quota import Store
+
+store = Store(
+    client,
+    "billing",
+    {"tenant": {"scheduled": {"capacity": 100, "schedule": 42}}},
+    calendars={42: Calendar("day", "Europe/Copenhagen", "example")},
+)
+```
+
+Choose `day`, `week` (Monday), `month` or `year`. The default tolerance is
+7200 seconds. A coverage miss triggers publication using Redis time and a
+retry with the original request. Reading usage alone never publishes.
+The [calendar vectors](../../spec/calendar.json) list local date, cadence,
+zone, period ID, start and exclusive end in UTC Unix seconds.
