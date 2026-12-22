@@ -7,6 +7,14 @@ Rust reference process. The suite covers atomic admission, refunds, replay,
 expiry, concurrent requests, plan changes, grant retirement, time-based
 policies and live usage.
 
+## Test an external Rust store
+
+The [Spanner emulator example](../../examples/spanner/README.md) runs
+`mise run spanner:check` in a separate package using the public store traits.
+Its [test adapter](../../examples/spanner/tests/contract.rs) includes the
+shared runner, implements `Fixture` and selects the static balance scenarios.
+Use that adapter as a starting point and declare which policies your store supports.
+
 ## Check the Rust stores
 
 Use Rust 1.100 or later. Run commands from the repository root.
@@ -21,7 +29,7 @@ Redis instance on port 6379 in another terminal and leave it running.
 
 ```sh
 CALCUGATOR_TEST_REDIS_URL=redis://127.0.0.1:6379/ \
-  cargo test --locked --all-features --test conformance -- --include-ignored
+  cargo test --locked --features redis --test conformance -- --include-ignored
 ```
 
 Expect two passing tests. Each runs every scenario. An assertion failure
@@ -29,6 +37,15 @@ identifies the scenario, step number and operation. The Redis adapter
 creates a fresh namespace per scenario and leaves test data behind. It
 advances only the test namespace's monotonic clock to a future epoch.
 Never use a production namespace for these tests.
+
+## Check PostgreSQL 19
+
+Run `mise run postgres:check` to start the project daemon and run the
+[PostgreSQL store](../reference/postgres.md) tests. They cover the portable
+scenarios with static allowances and concurrency limits, plus competing
+replays, bounded expiry and overflow. They skip telemetry assertions.
+Each scenario creates and drops its own schema. Stop the daemon with
+`mise daemon stop postgres`.
 
 ## Compare generated operations across stores
 
@@ -52,7 +69,19 @@ after every step. Sweeps drain both stores before comparison because
 each backend can count different internal cleanup records. Add a portable
 scenario for any mismatch once you've established the expected result.
 
-## Check the Python binding
+## Check the Python stores
+
+Run `mise run postgres:python-check` with uv installed to check the
+[Python PostgreSQL store](../../examples/postgres/pgquota.py). Its
+[runner](../../examples/postgres/check.py) reads the same four JSON files
+as Rust. Both PostgreSQL runners select scenarios with no plans and only
+static allowances and concurrency slots. They check operation results
+without Redis telemetry. Each scenario gets a new schema and a controlled
+clock. The two workers in a race use independent connections.
+
+For an existing test instance, set `CALCUGATOR_TEST_POSTGRES_URL` to a
+writable PostgreSQL 19 database where the role can create schemas and run
+`uv run --script examples/postgres/check.py` from the repository root.
 
 Follow the [Python example](../../examples/python/README.md) to run the
 same scenarios through redis-py and replay reservations between languages.

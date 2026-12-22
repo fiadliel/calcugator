@@ -10,6 +10,192 @@ observable results on both stores. Use the traces and models below for
 implementation details and longer sequences. For actual disconnects and
 process crashes, [test Redis failure recovery](failures.md).
 
+## Check clock rollback after cleanup
+
+The [store contract](../reference/contract.md#data-and-clock) requires one
+nondecreasing clock across payers. The [StoreClock model](../../spec/StoreClock.tla)
+explores a possible PostgreSQL implementation. A replacement primary can
+start at any wall time, but must retain committed data.
+
+Two workers can overlap on disjoint payers. An operation locks its logical
+keys, samples time, then commits. The model includes an ID issued at tick
+zero, a one-tick lease, a first-use cutoff at tick two and a published
+window covering ticks zero and one. A clock sample may jump to any of
+the three ticks. A later operation must see at least the time of every
+operation completed before it started. Concurrent disjoint calls may
+finish in either order.
+
+| TLC configuration | Result with TLC 2.19 |
+| --- | --- |
+| `ClockPayer` | `AtMostOnce` fails. Admit at 0, delete the receipt and idle payer at 2, then retry at 0. |
+| `ClockWindow` | `WindowStaysClosed` fails. After observing the stored window end, deleting the payer clock lets the same period cover time again. |
+| `ClockCleanup` | 20,300 states pass the three local checks for duplicate admission, lease revival and calendar reopening. Cleanup saves its timestamp before losing local state. |
+| `ClockNamespace` | `Monotone` fails even without cleanup. A finishes at 1, then B starts at 0. |
+| `ClockEarly` | `AtMostOnce` fails with durable clock rows when a delayed request keeps a sample taken before locking. Another worker can admit and evict that ID in between. |
+| `ClockSingle` | All four checks pass in 3,924 states with one permanent clock row. |
+| `StoreClock` | All four checks pass in 7,852 states with two permanent clock rows. |
+
+For either permanent scheme, read the maximum committed clock value across
+the namespace after acquiring all receipt, payer and schedule locks. Include
+absent IDs in the locking scheme. Use the greater of this value and one
+sample of [database wall time](https://www.postgresql.org/docs/19/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT).
+If the sample advances time, raise one clock row in the same transaction
+using a conditional update that can never lower it. Otherwise skip the
+write. This rule includes time reads, reports and denials. Commit before
+returning a result that exposes the advance. Keep clock rows through cleanup.
+
+For a prototype, test a separate SQL command for the clock read under
+[Read Committed](https://www.postgresql.org/docs/19/transaction-iso.html)
+after any lock wait. A [volatile function](https://www.postgresql.org/docs/19/xfunc-volatility.html)
+can use separate command snapshots inside one call. Compare a single row
+with multiple rows before choosing the more complex layout. Multiple rows
+spread writes but require reading the maximum across all of them.
+
+The model assumes exclusive logical locks, fresh reads and atomic commits.
+It checks bounded safety. The [PostgreSQL 19 probe](../../bench/postgres-clock.md)
+tests snapshot visibility after a lock wait and compares clock contention
+with one, four and sixteen rows. Failover durability, forward jumps and
+liveness need separate validation. See [calendar checks](../../spec/Calendar.tla)
+for publication and timezone changes.
+
+From `spec/`, run the three passing configurations first. The last four
+deliberately produce the counterexamples above.
+
+```sh
+for model in ClockSingle StoreClock ClockCleanup ClockPayer ClockWindow ClockNamespace ClockEarly; do
+  java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" -config "$model.cfg" StoreClock
+done
+```
+
+## Can the domain checkpoint advance once a minute?
+
+Keep the precise domain clock for the current [contract](../reference/contract.md#data-and-clock).
+Minute checkpoints can protect some accounting properties, but they let one
+worker disregard a time another worker already exposed. The failure needs
+only sequential calls. Changing the checkpoint to a second shrinks the
+rollback interval and still permits the same ordering near a boundary.
+
+[Checkpoint.tla](../../spec/Checkpoint.tla) models seven instants spaced
+20 seconds apart. An ID issued at 00:20 has a first-use cutoff at 01:20.
+A lease lasts 20 seconds from admission. Every call takes the maximum of
+wall time, the domain checkpoint and the relevant local time. Each advance
+of the checkpoint rounds down to a minute in the coarse configurations.
+A sweep can forget both receipt and payer time once the checkpoint covers
+cutoff. In this example that means 02:00. In general the extra retention
+is less than a minute plus any delay until the next sweep.
+
+| TLC 2.19 configuration | Result |
+| --- | --- |
+| CheckpointExact | All checks pass in 2,656 states when every observed tick advances the floor if newer. |
+| CheckpointLocal | 8,792 states pass local checks with delayed deletion and precise local times. |
+| CheckpointEarly | Admit at 00:20. Delete receipt and payer time at 01:20. Roll back to 01:00 and admit the same ID again. |
+| CheckpointFuture | After issuance at 00:20, a worker at 00:00 sees a future ID. |
+| CheckpointLate | Another key reaches 01:20. At 01:00 the unused ID still succeeds. No receipt ever existed to retain. |
+| CheckpointStale | Admit at 00:20. Another key reaches the deadline at 00:40. Replay at 00:20 returns open. |
+
+Local checks cover duplicate admission, revival after the payer itself
+observes expiry, reopening a boundary already observed on a calendar key
+and excess cumulative refill on a separate token key. The token key earns
+one unit per tick and spends all available units at each visit. Both policy
+keys retain exact local times. The model omits multi-payer operations,
+renewal, policy changes, concurrent transactions and real database locking.
+A passing local check gives no guarantee about an unrelated key's time.
+
+These results distinguish increased retention from a change to the API.
+Delaying cleanup fixes the duplicate trace. It cannot fix first use after
+cutoff or a stale lease replay. Even treating the issued timestamp as a
+lower bound would only address the future-ID trace. A backend that removes
+the precise shared floor needs another ordered time source or an explicit
+change to these semantics.
+
+From `spec/`, the first two checks should pass. The last four should each
+report the invariant violation above.
+
+```sh
+for model in Exact Local Early Future Late Stale; do
+  java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" -config "Checkpoint$model.cfg" Checkpoint
+done
+```
+
+## What if independent payers can observe different times?
+
+[BoundedTime.tla](../../spec/BoundedTime.tla) tests a relaxed clock and a
+conservative way to check deadlines. Keep the existing contract for leases.
+The relaxed clock can overstate remaining time. The conservative alternative
+can prevent an on-time settlement even with a perfectly steady wall clock.
+
+### Deriving the bound
+
+Let `S` be the checkpoint interval in whole milliseconds. Every call reads
+the durable floor `F` and the precise times of **all** participating payers.
+Take their maximum with wall time to obtain `t`. Atomically publish `t` to
+each participating payer and raise the domain floor to `floor(t / S) * S`
+if newer. Time-only calls also advance the floor. Every call must see at
+least the floor committed before it started. Reads from a lagging replica
+or a skipped checkpoint invalidate the bound.
+
+If the highest previously observed time is `H`, then `H < F + S`.
+Therefore `H - t <= S - 1`. The bound does not accumulate across calls
+linking different payers. It limits regression relative to completed
+observations. It does not bound physical clock error, a forward jump, or
+how long it takes wall time to recover. Each call still reads the shared
+floor, and an operation touching many payers may write many local times.
+
+### What can safely be promised?
+
+Given the **incoming** checkpoint, `U = max(t, F + S - 1)` covers both
+`t` and all previously observed times. If this call advances the checkpoint,
+`U = t`. Never persist `U` as observed time. For a conservative first use,
+require `issued <= t` and `U < issued + 60000`. For admission or replay,
+return at most `deadline - U` and require this to be positive. Accept
+settlement only when `U < deadline`. An ambiguous result needs a retry or
+an independent source of precise time. Declaring expiry early could
+release active holds. Retrying can still miss the settlement deadline.
+
+Here is the worst-case dispatch budget in milliseconds before RPC latency,
+assuming first use is eligible and the [client margin](../reference/quota.md)
+is 100 ms. Each cell is `max(0, TTL - (S - 1) - 100)`.
+
+| Checkpoint | Maximum regression | 1 s lease | 60 s lease |
+| --- | ---: | ---: | ---: |
+| 1 ms | 0 | 900 | 59,900 |
+| 100 ms | 99 | 801 | 59,801 |
+| 1 s | 999 | 0 | 58,901 |
+| 60 s | 59,999 | 0 | 0 |
+
+A 60 s first-use window can also become effectively much shorter. For an
+ID issued at 00:59.999, first use at 01:00.000 after another call publishes
+01:00 has an upper bound of 01:59.999, exactly the exclusive cutoff.
+Only 1 ms has elapsed. The conservative check cannot admit it.
+
+### Model results
+
+TLC 2.19 explored atomic calls at seven 20 s ticks. The ID is issued at
+00:20. A lease belongs to A. Calls can touch A, B, both together or neither.
+The model checks time ordering at the decision point. It omits network
+delay, concurrent transactions, cleanup, renewals and balance arithmetic.
+The [checkpoint model](#can-the-domain-checkpoint-advance-once-a-minute)
+checks cleanup separately.
+
+| BoundedTime configuration | Result |
+| --- | --- |
+| Exact | All checks pass in 653 states with an exact floor at the model resolution. |
+| Local | The regression bound and per-key ordering hold in 1,261 states with minute checkpoints. |
+| Guard | Conservative checks preserve the bound, deadlines and dispatch budget in 831 states. |
+| RawDeadline | B observes 01:20. A admits an unused ID at 01:00 after its cutoff has been observed. |
+| RawBudget | B observes 00:40. A admits at 00:20 and promises 20 seconds even though the deadline is 00:40. |
+| Admission | A 20 s lease requested at 00:20 has no guaranteed time left at the upper bound of 00:40. |
+| Settlement | Admit at 00:20 for 60 s. Advance the checkpoint at 01:00. Settlement at 01:00 is blocked because the upper bound reaches 01:40 and the deadline is 01:20. |
+
+From `spec/`, the first three configurations should pass. The last four
+deliberately produce the counterexamples above.
+
+```sh
+for model in Exact Local Guard RawDeadline RawBudget Admission Settlement; do
+  java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" -config "BoundedTime$model.cfg" BoundedTime
+done
+```
+
 ## Compare the memory and Redis stores
 
 Start a disposable Redis instance on port 6379. From the repository root,
@@ -275,6 +461,58 @@ window's refund to the current balance and should violate `Safe`. The
 third disables the worker deadline check. After a sweep, a worker can
 dispatch through its stale handle and violate `NoReleasedDispatch`.
 
+## Check calendar rollover
+
+The [calendar model](../../spec/Calendar.tla) follows one shared calendar,
+one two-unit bucket and two one-unit leases. Publishers A and B have
+different versions of the same timezone rules. They put the first reset at
+ticks 3 and 4 and the second at 6 and 8. The tolerance is one tick. The
+clock can stop at any tick from 0 through 10, or advance through several
+periods without a reservation.
+
+Run TLC 2.19 from `spec/`.
+
+```sh
+java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" Calendar
+```
+
+TLC checks **122,283 distinct states**. It explores publication of any
+of the four periods under either rule set, including stale proposals.
+It checks that IDs increase, the old window expires before a reset, and
+the accepted interval covers publication time within the allowed tolerance.
+The store decides whether to refund by comparing timestamps. The accounting
+check independently reconstructs the balance from the logical period ID of
+each admission.
+
+`CanAdvance` checks each publisher individually. If its rules offer an
+acceptable period, its on-demand proposal must be able to activate one.
+At tick 3, for example, B can propose period 2 even though its own clock
+rules still place it in period 1. At tick 6, B's proposed start at 8 is
+too far away. A can still publish. `Progress` checks eventual coverage
+after each gap, assuming weak fairness for each publisher's on-demand
+action. This assumes a continuously enabled publisher eventually acts.
+No time limit on publication follows from that assumption.
+
+Run each negative control by adding `-config FILE` before `Calendar` in
+the command above. Each run should produce the indicated counterexample.
+
+| Configuration | Changed rule | Expected failure |
+| --- | --- | --- |
+| `CalendarReopen.cfg` | Allow B to reopen A's expired period under the same ID | `NoReopen` |
+| `CalendarEarly.cfg` | Allow a new period before stored expiry | `NoEarlyReset` |
+| `CalendarWide.cfg` | Ignore the maximum lead of a proposed start | `ValidWindow` |
+| `CalendarRefund.cfg` | Credit an old cancellation to the new balance | `Accounting` |
+| `CalendarStuck.cfg` | Always propose the publisher's local period | `CanAdvance` |
+| `CalendarAdjacent.cfg` | Require consecutive period IDs after inactivity | Temporal violation of `Progress` |
+
+The model assumes atomic operations, a monotonic store clock and fixed
+calendar configuration. It uses precomputed UTC boundaries and abstracts
+rejected writes and replay as unchanged state. The [calendar vectors](../../spec/calendar.json)
+exercise date conversion. The [store tests](../../tests/scheduled.rs) and
+[language interoperability tests](../../tests/python.rs) exercise the
+implementations. The [distributed model](../../spec/Distributed.tla) covers
+message loss and replay separately.
+
 ## Check sliding window precision
 
 The [sliding model](../../spec/Sliding.tla) groups
@@ -283,15 +521,26 @@ the counters against the individual admission times after each tick,
 reservation and settlement. A four-tick lease allows refunds to arrive
 after the original charge has aged out.
 
-Run both configurations from `spec`.
+Run the four configurations from `spec`.
 
 ```sh
-java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" Sliding
-java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" -config RoundDown.cfg Sliding
+for model in Sliding RoundDown SlidingRing SlidingShortRing; do
+  java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers 2 -metadir "$(mktemp -d)" -config "$model.cfg" Sliding
+done
 ```
 
-The first run should pass. The second rounds admission time down and
-should violate `Safe` when a counter expires before its last debit.
+TLC 2.19 checks 76,300 distinct states for the original period and
+76,961 for `SlidingRing`, which uses four ticks and two slices.
+`RingMatches` compares occupied ring slots with independent counters
+indexed by absolute expiry. `RoundDown` should violate `Safe`.
+`SlidingShortRing` removes the extra slot. Admissions at ticks zero
+and three can then collide before the first expires, violating
+`RingMatches`. This model checks slot arithmetic and debit conservation.
+The [layout tests](../../tests/serialization/sliding.rs) exercise
+serialization, sparse and dense conversions, sweeps,
+overages, retry hints and next-expiry reporting against the memory store.
+See [benchmark instructions](../../bench/sliding-layouts.md#reproduce).
+
 The [Redis differential test](../../tests/sliding.rs)
 drives the namespace clock through 180 requests on two rotating buckets.
 It compares admission, retry hints, settlement, expiry and balance against

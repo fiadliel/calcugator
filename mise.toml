@@ -1,0 +1,56 @@
+[settings]
+experimental = true
+
+[daemons.postgres]
+preset = "postgres"
+version = "19"
+port = { auto = true, base = 15432 }
+
+[tasks."clock:check"]
+description = "Check clock rollback and receipt cleanup on PostgreSQL 19"
+daemons = "postgres"
+run = "python3 spec/postgres/clock.py check"
+
+[tasks."clock:bench"]
+description = "Compare PostgreSQL clock contention with one and multiple rows"
+daemons = "postgres"
+run = "python3 spec/postgres/clock.py bench"
+
+[tasks."postgres:check"]
+description = "Run the PostgreSQL 19 lease contract and concurrent store tests"
+daemons = "postgres"
+run = 'CALCUGATOR_TEST_POSTGRES_URL="$DATABASE_URL" cargo test --release --locked -p calcugator --all-features --test conformance -- --ignored postgres::'
+
+[tasks."stores:bench"]
+description = "Compare PostgreSQL and Redis lease lifecycles on loopback"
+daemons = "postgres"
+tools = { redis = "8.12.2" }
+run = "python3 bench/stores.py"
+
+[tasks."postgres:scale"]
+description = "Measure lease scaling and cleanup on a disposable PostgreSQL 19 cluster"
+tools = { postgres = "19" }
+run = "python3 bench/scale.py"
+
+[tasks."postgres:indexes"]
+description = "Compare receipt index plans in disposable PostgreSQL schemas"
+daemons = "postgres"
+run = "python3 -B bench/indexes.py"
+
+[tasks."postgres:cron"]
+description = "Check scheduled sweeps with pg_cron in an isolated PostgreSQL 19 container"
+run = "python3 spec/postgres/cron.py"
+
+[tasks."spanner:check"]
+description = "Test the external Rust store on a disposable local Spanner emulator"
+run = "python3 examples/spanner/check.py"
+
+[tasks."postgres:python"]
+description = "Run a Python lease and replay against the local PostgreSQL 19 daemon"
+daemons = "postgres"
+run = "uv run --script examples/postgres/demo.py"
+
+[tasks."postgres:python-check"]
+description = "Check the Python PostgreSQL store against the shared quota scenarios"
+daemons = "postgres"
+run = 'CALCUGATOR_TEST_POSTGRES_URL="$DATABASE_URL" uv run --script examples/postgres/check.py'

@@ -18,9 +18,10 @@ simulate a lost response. You only need Rust and a local checkout.
 | Manage agent spending | [Run the agent session example with memory or Redis](how-to/agent-session.md) |
 | Reconcile funds | [Settle a session grant with an external ledger](how-to/ledger.md) |
 | Release abandoned slots | [Run a Redis sweeper](how-to/sweep.md) |
+| Bound remote store load | [Configure queues, deadlines and cleanup capacity](how-to/overload.md) |
 | Monitor usage | [Measure refunds in Rust](how-to/telemetry.md) |
 | Evaluate a policy | [Try a stricter quota on live traffic](how-to/shadow.md) |
-| Use Python | [Reserve credits from Python with Redis](../examples/python/README.md) |
+| Use Python | [Redis](../examples/python/README.md) or [PostgreSQL 19](reference/postgres.md#call-the-store-from-python) |
 
 ## Reference
 
@@ -28,6 +29,7 @@ simulate a lost response. You only need Rust and a local checkout.
   [bucket policies](reference/quota.md#bucket-policies),
   [usage reports](reference/quota.md#live-quota-usage), and
   [recovery hints](reference/quota.md#recovery-hints).
+- [PostgreSQL 19](reference/postgres.md) covers the experimental lease store and its pool setup.
 - [Redis requirements](reference/quota.md#redis-requirements) and
   [sweeper settings](reference/quota.md#redis-sweeper) describe deployment
   and cleanup.
@@ -55,12 +57,25 @@ cargo doc --locked --all-features --no-deps
 
 ## For contributors
 
+Start with the [storage decisions and experiment boundaries](../bench/README.md).
+
 - [Run or port the conformance suite](development/conformance.md)
 - [Test Redis failure recovery](development/failures.md)
 - [Compare the stores and check the TLA+ models](development/quota.md)
 - [Check quota behavior under pressure](../bench/pressure.md)
+- [Compare direct PostgreSQL charges, reservations and minimal SQL](../bench/ladder.md)
 - [Measure accounting costs](../bench/quota.md)
+- [Compare Redis sliding-window layouts](../bench/sliding-layouts.md)
+- [Choose Redis sliding-window thresholds](../bench/crossover.md)
+- [Compare Redis wire and storage formats](../bench/serialization.md)
+- [Measure the cost of splitting Redis values](../bench/split.md)
 - [Measure admission while reading live quota](../bench/mixed-load.md)
+- [Compare PostgreSQL and Redis lease costs](../bench/stores.md)
+- [Compare concurrent clients sharing sliding quotas](../bench/contention.md)
+- [Compare precise and 100 ms PostgreSQL clocks](../bench/checkpoints.md)
+- [Measure PostgreSQL lease scaling and cleanup](../bench/scale.md)
+- [Compare PostgreSQL receipt indexes](../bench/indexes.md)
+- [Test clock rollback and contention with PostgreSQL 19](../bench/postgres-clock.md)
 - [Check the Rust public API](development/public-api.md)
 - [Write documentation](development/documentation.md)
 - [Test documentation changes](development/test-documentation.md)

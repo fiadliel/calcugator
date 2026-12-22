@@ -6,11 +6,21 @@ jobs:
   test:
     runs-on: ubuntu-latest
     services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 15
       redis:
         image: redis:8
         ports:
           - 6379:6379
     env:
+      CALCUGATOR_TEST_POSTGRES_URL: postgres://postgres:test@127.0.0.1:5432/postgres
       CALCUGATOR_TEST_REDIS_URL: redis://127.0.0.1:6379/
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +30,12 @@ jobs:
       - run: cargo +1.100.0 clippy --locked --all-targets --all-features -- -D warnings
       - run: >-
           cargo +1.100.0 test --locked --all-features --lib --test leases --test redis
-          --test shadow --test conformance --test grants --test agent_sessions --test policies --test revisions --test sliding
+          --test shadow --test conformance --test grants --test agent_sessions --test policies --test revisions --test sliding --test scheduled
           -- --include-ignored --skip sampling_pressure
+      - name: Check Redis storage layouts and density changes
+        run: >-
+          cargo +1.100.0 test --locked --all-features --test serialization --
+          --ignored --exact sliding::equivalent sliding::density_changes split::equivalent
       - run: cargo +1.100.0 test --locked --all-features --doc
       - uses: actions/setup-python@v6
         with:
@@ -36,7 +50,9 @@ jobs:
           uv run --locked ty check
           uv run --locked python -m pytest -q
           uv run --locked python demo.py
-      - name: Replay reservations between Rust and Python
+      - name: Check Python PostgreSQL store against the shared contract
+        run: uv run --script examples/postgres/check.py
+      - name: Check replay and calendar rollover between Rust and Python
         env:
           CALCUGATOR_PYTHON: examples/python/.venv/bin/python
         run: cargo +1.100.0 test --locked --all-features --test python -- --ignored
