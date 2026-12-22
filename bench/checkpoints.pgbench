@@ -1,0 +1,21 @@
+-- Three autocommit transactions per lease, including fresh ID issuance.
+\set seq :seq + 1
+\set i :seq + 17 * :client_id
+\set payer CASE WHEN :scope = 0 THEN 0 WHEN :scope = 1 THEN :client_id WHEN :i % 5 = 0 THEN 4 + (:i / 5) % 60 ELSE :i % 4 END
+\set nonce :seq * 128 + :client_id
+SELECT quota_now() AS issued \gset
+SELECT code = 'open' AS admitted FROM quota_apply(
+    'reserve', :issued, :nonce::text, 30000,
+    ARRAY['allowance:' || :payer::text, 'slot:' || :payer::text],
+    ARRAY[4294967295,4294967295], ARRAY[false,true],
+    ARRAY[10,1]::bigint[], NULL, NULL) \gset
+\if :admitted
+SELECT code = 'ambiguous' AS ambiguous FROM quota_apply(
+    'settle', :issued, :nonce::text, 30000,
+    ARRAY['allowance:' || :payer::text, 'slot:' || :payer::text],
+    ARRAY[4294967295,4294967295], ARRAY[false,true],
+    ARRAY[10,1]::bigint[], ARRAY[7,0]::bigint[], NULL) \gset
+\if :ambiguous
+INSERT INTO uncertain VALUES (:nonce);
+\endif
+\endif

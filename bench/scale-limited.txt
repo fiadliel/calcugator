@@ -1,0 +1,9 @@
+sweep calls=9 removed=0 longest=5.322459ms
+sweep calls=1364 removed=0 longest=1.468709ms
+sweep calls=1364 removed=0 longest=1.344084ms
+sweep calls=1364 removed=0 longest=3.299125ms
+sweep calls=1403 removed=13994 longest=7.384875ms
+sweep calls=1929 removed=172569 longest=29.277625ms
+sweep calls=1909 removed=163237 longest=9.019459ms
+connections=32 swept=349800 overdue=0
+StoreLoad { foreground: QueueStats { in_flight: 0, queued: 0, admitted: 936796, rejected: 0, timed_out: 0, cancelled: 0, waits: 280044, wait_time: 37.523475946s, max_wait: 34.8695ms }, completion: QueueStats { in_flight: 0, queued: 0, admitted: 933756, rejected: 0, timed_out: 0, cancelled: 0, waits: 788358, wait_time: 203.66838066s, max_wait: 10.452958ms }, maintenance: QueueStats { in_flight: 0, queued: 0, admitted: 9342, rejected: 0, timed_out: 0, cancelled: 0, waits: 0, wait_time: 0ns, max_wait: 0ns } }

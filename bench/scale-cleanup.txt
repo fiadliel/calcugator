@@ -1,0 +1,16 @@
+sweep calls=1 removed=0 longest=100.750417ms
+sweep calls=1 removed=0 longest=15.000740792s
+sweep calls=1 removed=0 longest=15.000994917s
+sweep calls=1 removed=0 longest=15.000942917s
+sweep calls=2 removed=512 longest=15.004555875s
+sweep calls=2 removed=512 longest=15.004624208s
+sweep calls=2 removed=512 longest=15.004534958s
+connections=32 swept=1536 overdue=345724
+sweep calls=9 removed=0 longest=7.144125ms
+sweep calls=1361 removed=0 longest=3.625208ms
+sweep calls=1353 removed=0 longest=2.158666ms
+sweep calls=1361 removed=0 longest=1.871709ms
+sweep calls=1370 removed=6955 longest=30.114625ms
+sweep calls=1466 removed=170536 longest=23.071333ms
+sweep calls=1337 removed=161291 longest=98.870333ms
+connections=33 swept=338782 overdue=5657

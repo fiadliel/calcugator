@@ -1,0 +1,8 @@
+sweep calls=9 removed=0 longest=8.208625ms
+sweep calls=1364 removed=0 longest=1.38425ms
+sweep calls=1364 removed=0 longest=1.780834ms
+sweep calls=1359 removed=0 longest=49.114583ms
+sweep calls=1405 removed=13913 longest=13.045542ms
+sweep calls=1932 removed=172467 longest=8.446542ms
+sweep calls=1886 removed=154001 longest=5.214209ms
+connections=33 swept=340381 overdue=0
