@@ -1,5 +1,8 @@
 # Measure shared quota accounting
 
+For the comparison of JSON and MessagePack on the wire and in storage, see
+[Redis serialization measurements](serialization.md).
+
 Use the [quota probe](../tests/quota_bench.rs) to
 measure accounting, live reports, telemetry, contention, and Redis admission.
 The probe excludes operation execution and provider work.
